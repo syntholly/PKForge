@@ -124,6 +124,8 @@ public sealed partial class BankWallpaperPicker : IPadPagingHandler
 
     private void Close(BankWallpaper? chosen)
     {
+        _touchScroll.Suspend();
+        _pacer.Pause();
         _board?.Free();
         _router?.Remove(this);
         _host.Remove(_overlay);

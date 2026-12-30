@@ -560,9 +560,12 @@ internal static class DialPictures
             made = await Task.Run(async () =>
             {
                 var path = await (key.Kind switch { Kind.Logo => GameArt.GetLogoAsync(key.Game), Kind.Icon => GameArt.GetIconAsync(key.Game), _ => GameArt.GetHeroAsync(key.Game) });
-                if (path is null || SKBitmap.Decode(path) is not { } whole) return null;
-                using (whole)
+                if (path is null) return null;
+                var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+                return await AssetDecodeGate.RunAsync<SKImage?>(() =>
                 {
+                    using var whole = SKBitmap.Decode(bytes);
+                    if (whole is null) return null;
                     if (key.Kind != Kind.Logo) return SKImage.FromBitmap(whole);
                     var drawn = StoragePaint.OpaqueBounds(whole, new SKRectI(0, 0, whole.Width, whole.Height), 8);
                     if (drawn.IsEmpty) return null;
@@ -570,10 +573,10 @@ internal static class DialPictures
                     using var cut = new SKBitmap(drawn.Width, drawn.Height, whole.ColorType, whole.AlphaType);
                     using (var canvas = new SKCanvas(cut)) canvas.DrawBitmap(whole, drawn, new SKRect(0, 0, drawn.Width, drawn.Height));
                     return SKImage.FromBitmap(cut);
-                }
+                }).ConfigureAwait(false);
             });
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
         Made[key] = made;
         if (!Loading.Remove(key, out var waiting) || made is null) return;
         foreach (var ready in waiting) ready();

@@ -393,10 +393,8 @@ public sealed partial class HomePage : ContentPage, ISystemBackHandler
         if (!_scannedOnce)
         {
             _scannedOnce = true;
-            // The shelf's scan goes first, alone. The park's warm-up waits for it and runs on the
-            // pool: its service brings the Bank, whose index (one JSON file for every banked
-            // Pokémon) is read when first asked for. On the UI thread it held Home's first frame
-            // back; beside the scan it slowed the shelf down.
+            // Scan once in the background. Poképark initialization waits until the player opens
+            // it so its first-use bank reads cannot compete with Home and the shelf scan.
             var services = IPlatformApplication.Current?.Services;
             var scan = _viewModel.RescanCommand.ExecuteAsync(null);
             if (services is not null)
@@ -405,24 +403,14 @@ public sealed partial class HomePage : ContentPage, ISystemBackHandler
                 // unless a linked folder doesn't answer.
                 _ = Task.WhenAny(scan, Task.Delay(TimeSpan.FromSeconds(30))).ContinueWith(_ => services.GetService<PkforgeFolder>()?.RequestSync(TimeSpan.Zero),
                     CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-                _parkWarm = scan.ContinueWith(_ =>
-                {
-                    WarmFirstSave();
-                    var parkWatch = System.Diagnostics.Stopwatch.StartNew();
-                    if (services.GetService<PokeparkService>() is not { } park) return;
-                    PerfTrace.Log("start.park-service-resolve", parkWatch);
-                    park.EnsureInitialized();
-                    HabitatCatalog.Warm(park.LoadRoster().Select(mon => (mon.Species, mon.Form)));
-                    PerfTrace.Log("start.park-warm", parkWatch);
-                    GameArt.SweepOldCopies();
-                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                _ = scan.ContinueWith(_ => GameArt.SweepOldCopies(),
+                    CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
             }
         }
         // Until the setup is over nothing else asks anything.
         if (setup) setup = SetupWizard.Meet(this);
         var host = IPlatformApplication.Current?.Services.GetService<ISecondaryDisplayHost>();
         if (host is AndroidSecondaryDisplayHost { IsAvailable: true } lower) lower.ShowSoon();
-        if (_parkPage is null) _ = PrebuildParkAsync();
 
         // Returning from Android's install-unknown-apps screen finishes an update the
         // user already accepted with YES. No second question, no manual Check for update.
@@ -2006,6 +1994,9 @@ public sealed partial class HomePage : ContentPage, ISystemBackHandler
         var frame = ShowOpening();
         try
         {
+            var warmWatch = System.Diagnostics.Stopwatch.StartNew();
+            await FirstSaveWarm.Value;
+            PerfTrace.Log("open.first-screen-warm", warmWatch);
             await _viewModel.OpenAsync(save);
             PerfTrace.Since("open.total", "open.session", close: false);
             if (_viewModel.OpenedSave)
@@ -2094,7 +2085,9 @@ public sealed partial class HomePage : ContentPage, ISystemBackHandler
         _hostGrid.Remove(frame);
     }
 
-    /// <summary>What the first save opened needs whatever the save: the page's small art and the tables of its lower screen.</summary>
+    private static readonly Lazy<Task> FirstSaveWarm = new(() => Task.Run(WarmFirstSave));
+
+    /// <summary>What the first save opened needs: the page's small art and the tables of its lower screen.</summary>
     private static void WarmFirstSave()
     {
         try
@@ -2191,45 +2184,13 @@ public sealed partial class HomePage : ContentPage, ISystemBackHandler
             OpenSaveAsync(save).Observe("home", ReportError);
             return Task.CompletedTask;
         };
+        page.OpenBankEntry = async entry =>
+        {
+            var bank = services.GetRequiredService<BankPage>();
+            bank.Reveal(entry.Box, entry.Slot);
+            await Navigation.PushAsync(bank);
+        };
         await Navigation.PushAsync(page);
-    }
-
-    private bool _parkPrebuildQueued;
-
-    /// <summary>The launch's park warm-up (after the scan): the page is prebuilt after it, so
-    /// the UI thread never waits on the Bank's index being read.</summary>
-    private static Task _parkWarm = Task.CompletedTask;
-
-    /// <summary>
-    /// The park's page takes a moment to build on the UI thread, so it is built ahead, for an
-    /// instant first visit. It waits for the shelf's scan and the park's warm-up (the launch's own
-    /// work goes first), then for a moment without a press, and is built only while Home is in front,
-    /// never under another screen's first frames.
-    /// </summary>
-    private async Task PrebuildParkAsync()
-    {
-        if (_parkPrebuildQueued) return;
-        _parkPrebuildQueued = true;
-        try
-        {
-            await Task.Delay(250);
-            for (var waited = 0; _viewModel.IsBusy && waited < 10_000; waited += 100)
-                await Task.Delay(100);
-            try { await _parkWarm; }
-            catch (Exception) { /* a failed warm-up only means the page warms itself */ }
-            var ready = Environment.TickCount64;
-            while (_isAppearing && _parkPage is null && (Environment.TickCount64 - Math.Max(ready, _lastPressMs) < 1500 || _opening is not null
-                || IPlatformApplication.Current?.Services.GetService<GamepadRouter>()?.IsTop(this) != true))
-                await Task.Delay(250);
-            if (_parkPage is not null || !_isAppearing) return;
-            var parkWatch = System.Diagnostics.Stopwatch.StartNew();
-            _parkPage = IPlatformApplication.Current?.Services.GetService<PokeparkPage>();
-            PerfTrace.Log("start.park-page-build", parkWatch);
-        }
-        finally
-        {
-            _parkPrebuildQueued = false;
-        }
     }
 
     private async Task PushParkAsync()
@@ -2239,7 +2200,10 @@ public sealed partial class HomePage : ContentPage, ISystemBackHandler
         {
             var services = IPlatformApplication.Current?.Services
                 ?? throw new InvalidOperationException("MAUI services are unavailable.");
+            PerfTrace.Mark("park.open");
+            var buildWatch = System.Diagnostics.Stopwatch.StartNew();
             _parkPage ??= services.GetRequiredService<PokeparkPage>();
+            PerfTrace.Log("park.page-build", buildWatch);
             await Navigation.PushAsync(_parkPage);
         }
         finally

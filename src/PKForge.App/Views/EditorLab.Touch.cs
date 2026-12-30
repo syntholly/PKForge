@@ -532,8 +532,8 @@ internal static partial class EditorLab
                 if (Art(ribbon.Art) is { } art)
                 {
                     using var dim = has ? null : new SKPaint { Color = SKColors.White.WithAlpha(0x82) };
-                    var image = SpriteImages.Of(art);
-                    b.A.Canvas.DrawImage(image, new SKRect(0, 0, art.Width, art.Height), SKRect.Create(ChipArt.Round(left + 4), y + 6, 32, 32), ChipArt.Soft, dim);
+                    b.A.Canvas.DrawImage(art.Image, new SKRect(art.Drawn.Left, art.Drawn.Top, art.Drawn.Right, art.Drawn.Bottom),
+                        SKRect.Create(ChipArt.Round(left + 4), y + 6, 32, 32), ChipArt.Soft, dim);
                 }
                 var (ink, shade) = has && !ribbon.ReadOnly ? (DialTone.Current.Ink, SaveDial.Under) : (has ? Ink : SoftCold, ShadowInk);
                 var room = wide - Gap - 44 - (ribbon.Max > 1 && has ? 22 : 0);

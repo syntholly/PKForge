@@ -17,6 +17,7 @@ public static class PksmIcons
 {
     private static readonly Dictionary<string, byte[]> Png = new(StringComparer.Ordinal);
     private static readonly object Gate = new();
+    private static readonly SemaphoreSlim SourceBuildGate = new(1, 1);
 
     // Cyan and dark icons are tinted with theme colors: a new theme starts a new cache.
     static PksmIcons() => ColorTheme.Changed += () => { lock (Gate) Png.Clear(); };
@@ -44,6 +45,63 @@ public static class PksmIcons
     public static bool IsNative(string name) => name is
         "retroarch" or "azahar" or "eden" or "ribbons" or "pokerus-infected" or "pokerus-cured";
 
+    /// <summary>A tinted Skia bitmap for paint paths; the package read and decode happen off the UI thread.</summary>
+    public static SKBitmap? Bitmap(string name, string tint = Indigo)
+    {
+        var key = $"pksm-bitmap:{ColorTheme.Version}:{name}|{tint}";
+        if (name.StartsWith("ui:", StringComparison.Ordinal))
+            return PackageAssetCache.Get(key, $"ui/pksm/{name[3..]}", DecodeImmutable);
+
+        if (name is "pokerus-infected" or "pokerus-cured")
+        {
+            var encoded = name == "pokerus-infected" ? PokerusInfectedPng : PokerusCuredPng;
+            return PackageAssetCache.GetFromBytes(key, () => Convert.FromBase64String(encoded), bytes => Tint(bytes, tint));
+        }
+
+        var asset = Asset(name);
+        return PackageAssetCache.Get(key, $"ui/pksm/{asset}", bytes => Tint(bytes, tint));
+    }
+
+    private static SKBitmap? DecodeImmutable(byte[] bytes)
+    {
+        var bitmap = SKBitmap.Decode(bytes);
+        bitmap?.SetImmutable();
+        return bitmap;
+    }
+
+    private static SKBitmap? Tint(byte[] bytes, string tint)
+    {
+        var bitmap = SKBitmap.Decode(bytes);
+        if (bitmap is null) return null;
+        try
+        {
+            if (TintColor(tint) is { } color)
+            {
+                using var canvas = new SKCanvas(bitmap);
+                using var paint = new SKPaint { Color = color, BlendMode = SKBlendMode.SrcIn };
+                canvas.DrawRect(0, 0, bitmap.Width, bitmap.Height, paint);
+            }
+            bitmap.SetImmutable();
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    private static SKColor? TintColor(string tint) => tint switch
+    {
+        Periwinkle or Native => null,
+        White => SKColors.White,
+        Ink => Pksm.PanelWhite,
+        Dark => Pksm.LogoVoid,
+        Bad => UiTokens.Bad.ToSKColor(),
+        Cyan => Pksm.LogoCyan,
+        _ => Pksm.LogoCyan,
+    };
+
     /// <summary>Decodes a bundled icon, tinted, as PNG bytes (cached). Safe to call from any thread.</summary>
     public static byte[] GetPng(string name, string tint = Indigo)
     {
@@ -66,17 +124,7 @@ public static class PksmIcons
                 raw = ms.ToArray();
             }
 
-            var color = tint switch
-            {
-                Periwinkle => (SKColor?)null, // native
-                Native => (SKColor?)null,
-                White => SKColors.White,
-                Ink => Pksm.PanelWhite,
-                Dark => Pksm.LogoVoid,
-                Bad => UiTokens.Bad.ToSKColor(),
-                Cyan => Pksm.LogoCyan,
-                _ => Pksm.LogoCyan,
-            };
+            var color = TintColor(tint);
 
             byte[] result;
             if (color is null)
@@ -99,9 +147,17 @@ public static class PksmIcons
         }
     }
 
+    /// <summary>Builds an image-source payload away from the UI thread, one icon at a time.</summary>
+    public static async Task<byte[]> GetPngAsync(string name, string tint, CancellationToken cancellationToken)
+    {
+        await SourceBuildGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return await Task.Run(() => GetPng(name, tint), cancellationToken).ConfigureAwait(false); }
+        finally { SourceBuildGate.Release(); }
+    }
+
     /// <summary>A tinted icon as a MAUI image source.</summary>
     public static ImageSource Source(string name, string tint = Indigo)
-        => IconStream.Source(() => GetPng(name, tint));
+        => IconStream.Source(cancellationToken => GetPngAsync(name, tint, cancellationToken));
 
     /// <summary>A ready icon view at a given display size (nearest-neighbor crispness comes from the pixel art itself).</summary>
     public static Image Icon(string name, double size = 28, string tint = Indigo)

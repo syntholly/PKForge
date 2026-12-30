@@ -82,34 +82,20 @@ public static partial class BankEntryEditor
         {
             if (names[id].Length == 0) continue;
             var cached = System.IO.Path.Combine(directory, ItemArt.Slug(names[id]) + ".png");
-            items.Add(new PickItem(id, names[id], File.Exists(cached) ? cached : null));
+            items.Add(new PickItem(id, names[id], cached));
         }
         return items;
     }
 
-    internal static List<PickItem> BallIcons(IReadOnlyList<string> names)
+    internal static async Task<List<PickItem>> BallIconsAsync(IReadOnlyList<string> names)
     {
-        var items = new List<PickItem>();
-        for (var id = 1; id < names.Count; id++)
+        var ids = Enumerable.Range(1, Math.Max(0, names.Count - 1)).Where(id => names[id].Length > 0).ToArray();
+        var paths = await Task.WhenAll(ids.Select(async id =>
         {
-            if (names[id].Length == 0) continue;
-            items.Add(new PickItem(id, names[id], BallIconPath(id)));
-        }
-        return items;
-    }
-
-    private static string? BallIconPath(int ball)
-    {
-        var cache = System.IO.Path.Combine(FileSystem.CacheDirectory, $"ballicon-{ball}.png");
-        if (File.Exists(cache)) return cache;
-        try
-        {
-            using var asset = FileSystem.OpenAppPackageFileAsync($"balls/_ball{ball}.png").GetAwaiter().GetResult();
-            using var output = File.Create(cache);
-            asset.CopyTo(output);
-            return cache;
-        }
-        catch { return null; }
+            try { return await AppPackage.PathOfAsync($"balls/_ball{id}.png").ConfigureAwait(false); }
+            catch (Exception error) when (error is not OutOfMemoryException) { return null; }
+        }));
+        return [.. ids.Select((id, index) => new PickItem(id, names[id], paths[index]))];
     }
 
     /// <summary>
@@ -618,7 +604,7 @@ public static partial class BankEntryEditor
             empty = ribbons.Count == 0 && rows.Count == 0 ? "This Pokémon can't have Pokérus or ribbons." : null;
             var rowCount = (ribbons.Count + EditorLab.RibbonColumns - 1) / EditorLab.RibbonColumns;
             _ribbonRow = Math.Clamp(_ribbonRow, 0, Math.Max(0, rowCount - EditorLab.RibbonRows));
-            return new LabAwards([.. ribbons.Select(r => new LabRibbon(r.Name, r.Value, r.MaxValue, r.IsReadOnly, AwardsEditor.RibbonIconPath(r.Id, r.MaxValue, r.Value)))],
+            return new LabAwards([.. ribbons.Select(r => new LabRibbon(r.Name, r.Value, r.MaxValue, r.IsReadOnly, AwardsEditor.RibbonAssetPath(r.Id, r.MaxValue, r.Value)))],
                 _ribbonRow, rows, training is null ? null : (training.Medals, MonSuperTraining.RegularCount + MonSuperTraining.SecretCount));
         }
 
@@ -1123,7 +1109,7 @@ public static partial class BankEntryEditor
 
         private async Task EditBallAsync()
         {
-            var pick = await PickerMenu.ShowAsync(_host, "Ball", BallIcons(_data.BallNames), _detail.Ball);
+            var pick = await PickerMenu.ShowAsync(_host, "Ball", await BallIconsAsync(_data.BallNames), _detail.Ball);
             if (pick is not null) { _session.ApplyEdit(0, 0, new EntityEdit(Ball: pick.Id)); _dirty = true; }
         }
 

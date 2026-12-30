@@ -202,7 +202,7 @@ internal sealed partial class MysteryGiftPage : ISystemBackHandler
     {
         await GiftArt.PreloadAsync();
         // Every generation at once: the tables these gifts are numbered in then never change under them.
-        EventArchive.EnsureLoaded(AllGenerations);
+        await Task.Run(() => EventArchive.EnsureLoaded(AllGenerations));
         if (FromHome)
         {
             // No save: its own ribbon stays empty, the generations' are read with the first screen up.

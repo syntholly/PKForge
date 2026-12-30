@@ -66,7 +66,11 @@ public static class PokeparkWidgetPublisher
     {
         var services = IPlatformApplication.Current?.Services;
         if (services?.GetService<PokeparkService>() is not { } park || services.GetService<PokeparkSpriteService>() is not { } walking) return null;
-        var roster = await Task.Run(park.LoadRoster).ConfigureAwait(false);
+        var roster = await Task.Run(() =>
+        {
+            park.EnsureInitialized();
+            return park.LoadRoster();
+        }).ConfigureAwait(false);
         var moments = services.GetService<PokeparkSocialService>() is { } social
             ? await Task.Run(() => social.Journal(6).Select(e => e.Text).ToArray()).ConfigureAwait(false)
             : [];

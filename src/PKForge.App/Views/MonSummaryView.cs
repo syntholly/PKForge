@@ -304,21 +304,7 @@ public sealed class MonSummaryView : ContentView
 
     private const float TabWidth = 132, TabSlant = 28, TabTop = 28, TabLeft = 12, TabStep = TabWidth - TabSlant;
 
-    private static readonly Dictionary<string, SKImage?> Icons = new();
-
-    private static SKImage? Icon(string name)
-    {
-        if (Icons.TryGetValue(name, out var image)) return image;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/design/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { image = null; }
-        Icons[name] = image;
-        return image;
-    }
+    private static SKImage? Icon(string name) => PackageAssetCache.Image($"ui/design/{name}.png");
 
     private void PaintTabs(object? sender, SKPaintSurfaceEventArgs args)
     {

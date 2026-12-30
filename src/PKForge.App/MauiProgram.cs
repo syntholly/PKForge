@@ -24,17 +24,8 @@ public static class MauiProgram
         Views.PixelButtons.Register();
         Views.InPlaceTyping.Register();
 #endif
-        // The artist's egg frames, read from the package the first time a painter asks for one.
-        PKForge.Chrome.EggSprite.Load = frame =>
-        {
-            try
-            {
-                using var stream = FileSystem.OpenAppPackageFileAsync($"ui/egg/egg-{frame}.png").GetAwaiter().GetResult();
-                using var bitmap = SkiaSharp.SKBitmap.Decode(stream);
-                return bitmap is null ? null : SkiaSharp.SKImage.FromBitmap(bitmap);
-            }
-            catch (Exception) { return null; } // a missing frame draws nothing
-        };
+        // Egg frames load after the first paint asks for them, off the UI thread.
+        PKForge.Chrome.EggSprite.Load = frame => Services.PackageAssetCache.Image($"ui/egg/egg-{frame}.png");
         builder.UseMauiApp<App>().UseSkiaSharp()
             .ConfigureFonts(fonts =>
             {

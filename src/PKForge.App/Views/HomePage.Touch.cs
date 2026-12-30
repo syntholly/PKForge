@@ -236,7 +236,8 @@ public sealed partial class HomePage
                 var x = 2 - slant + i * step;
                 var shape = DialArt.Lean(x, x + step - 8, top, top + tall, slant, 3);
                 b.A.Plate(shape, i == aimed ? DialPlate.Gloss : DialPlate.Cold, shadow: i == aimed);
-                if (HomeTitleView.Picture(places[i].Picture) is var (image, ink)) Lettering(b, image, ink, x + (step - 8 + slant) / 2, top + tall / 2, size);
+                if (HomeTitleView.Picture(places[i].Picture) is { } picture)
+                    Lettering(b, picture.Item1, picture.Item2, x + (step - 8 + slant) / 2, top + tall / 2, size);
                 b.Hit(shape, places[i].Act);
                 if ((i == 0 ? _bankNews : i == 3 ? _parkNews : null) is { Length: > 0 } news) News(b, news, x + step - 12, top - 7);
             }

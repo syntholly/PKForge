@@ -209,8 +209,6 @@ public static class Kit
         return keys.Any(k => k is null) ? [] : [.. keys.OfType<SKImage>()];
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SKImage?> KeyImages = new(StringComparer.Ordinal);
-
     /// <summary>A pad key's art in a canvas, tinted like the footer keys, for keys shown in a painted panel.</summary>
     internal static void PaintKey(SKCanvas c, string glyph, SKRect dest, SKColor? color = null)
     {
@@ -226,18 +224,7 @@ public static class Kit
             if (KeyArt.TryGetValue(glyph, out var art)) KeyImage(art);
     }
 
-    private static SKImage? KeyImage(string name)
-    {
-        if (KeyImages.TryGetValue(name, out var image)) return image;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/design/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { image = null; }
-        return KeyImages.GetOrAdd(name, image);
-    }
+    private static SKImage? KeyImage(string name) => PackageAssetCache.Image($"ui/design/{name}.png");
 
     /// <summary>
     /// A footer key: the pixel button tinted cyan for the console's buttons, and a

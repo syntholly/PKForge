@@ -1,3 +1,4 @@
+using PKForge.App.Services;
 using SkiaSharp;
 
 namespace PKForge.App.Views;
@@ -9,7 +10,9 @@ namespace PKForge.App.Views;
 /// </summary>
 public static class PixelFont
 {
-    private static readonly object Gate = new(), Reading = new();
+    private static readonly object Gate = new();
+    private static readonly Dictionary<long, WeakReference<FrameInvalidator>> FaceWaiters = [];
+    private static readonly Dictionary<long, WeakReference<FrameInvalidator>> FallbackWaiters = [];
     private static SKTypeface? _face;
     private static Task? _loadTask;
 
@@ -19,18 +22,12 @@ public static class PixelFont
         {
             var face = Volatile.Read(ref _face);
             if (face is not null) return face;
+            WatchCurrentPaint(FaceWaiters, ref _face);
             _ = WarmAsync();
             // Font loading must never block a Skia paint callback. The next timer
             // repaint automatically picks up the bundled face after it is ready.
             return SKTypeface.Default;
         }
-    }
-
-    /// <summary>The face, read on the spot when it is not there yet: for a screen that keeps it from its start.</summary>
-    internal static SKTypeface Read()
-    {
-        if (Volatile.Read(ref _face) is null) Load();
-        return Volatile.Read(ref _face)!;
     }
 
     public static Task WarmAsync()
@@ -41,20 +38,12 @@ public static class PixelFont
 
     private static void Load()
     {
-        lock (Reading)
-        {
-            if (Volatile.Read(ref _face) is not null) return;
-            SKTypeface face;
-            try
-            {
-                face = Open("NDS12.ttf") ?? SKTypeface.Default;
-            }
-            catch
-            {
-                face = SKTypeface.Default;
-            }
-            Volatile.Write(ref _face, face);
-        }
+        if (Volatile.Read(ref _face) is not null) return;
+        SKTypeface face;
+        try { face = Open("NDS12.ttf") ?? SKTypeface.Default; }
+        catch { face = SKTypeface.Default; }
+        Volatile.Write(ref _face, face);
+        NotifyWaiters(FaceWaiters);
     }
 
     /// <summary>A bundled font, or null. Reads storage.</summary>
@@ -69,6 +58,7 @@ public static class PixelFont
         {
             var face = Volatile.Read(ref _fallback);
             if (face is not null) return face;
+            WatchCurrentPaint(FallbackWaiters, ref _fallback);
             _ = WarmFallbackAsync();
             return SKTypeface.Default;
         }
@@ -94,8 +84,36 @@ public static class PixelFont
                 Volatile.Write(ref _fallback, face);
                 // Every Skia painter falls back to it for glyphs NDS12 lacks (Japanese, full-width).
                 if (!ReferenceEquals(face, SKTypeface.Default)) PKForge.Chrome.TextFallback.Preferred = face;
+                NotifyWaiters(FallbackWaiters);
             });
     }
 
     private static Task? _fallbackTask;
+
+    private static void WatchCurrentPaint(Dictionary<long, WeakReference<FrameInvalidator>> waiters, ref SKTypeface? typeface)
+    {
+        if (FrameInvalidator.Painting is not { } frame) return;
+        var ready = false;
+        lock (Gate)
+        {
+            ready = Volatile.Read(ref typeface) is not null;
+            if (!ready) waiters[frame.Id] = new WeakReference<FrameInvalidator>(frame);
+        }
+        if (ready) frame.AssetReady();
+    }
+
+    private static void NotifyWaiters(Dictionary<long, WeakReference<FrameInvalidator>> waiters)
+    {
+        FrameInvalidator[] frames;
+        lock (Gate)
+        {
+            frames = waiters.Values
+                .Select(weak => weak.TryGetTarget(out var frame) ? frame : null)
+                .Where(frame => frame is not null)
+                .Cast<FrameInvalidator>()
+                .ToArray();
+            waiters.Clear();
+        }
+        foreach (var frame in frames) frame.AssetReady();
+    }
 }

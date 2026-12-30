@@ -26,20 +26,23 @@ public sealed partial class GameArtPreview : IPadPagingHandler
     private readonly string _caption;
     private readonly SKColor _plastic;
     private (SKRect Rect, PadButton Button)[] _hintHits = [];
+    private const int PreviewMaxDimension = 1024;
 
     /// <summary>True when the player chose to use the image.</summary>
-    public static Task<bool> ShowAsync(Grid host, byte[] png, GameArtKind kind, string gameName, string caption, Color plastic) =>
-        new GameArtPreview(host, png, kind, gameName, caption, plastic)._result.Task;
+    public static async Task<bool> ShowAsync(Grid host, byte[] png, GameArtKind kind, string gameName, string caption, Color plastic)
+    {
+        var image = await AssetDecodeGate.RunAsync<SKImage?>(() => Decode(png));
+        return await new GameArtPreview(host, image, kind, gameName, caption, plastic)._result.Task;
+    }
 
-    private GameArtPreview(Grid host, byte[] png, GameArtKind kind, string gameName, string caption, Color plastic)
+    private GameArtPreview(Grid host, SKImage? image, GameArtKind kind, string gameName, string caption, Color plastic)
     {
         _host = host;
         _kind = kind;
         _gameName = gameName;
         _caption = caption;
         _plastic = plastic.ToSKColor();
-        try { _image = SKImage.FromEncodedData(png); }
-        catch (ArgumentException) { _image = null; }
+        _image = image;
         _router = IPlatformApplication.Current?.Services.GetService<GamepadRouter>();
         _canvas = new SKCanvasView { EnableTouchEvents = true };
         _canvas.PaintSurface += PaintGuard.Wrap("GameArtPreview.Paint", Paint);
@@ -47,6 +50,16 @@ public sealed partial class GameArtPreview : IPadPagingHandler
         var window = new Border { Content = _canvas, StrokeThickness = 0, BackgroundColor = Colors.Transparent, Margin = TouchMode.On ? default : new Thickness(60, 20) };
         _overlay = Kit.AttachOverlay(host, window, () => Close(false));
         _router?.Push(this);
+    }
+
+    private static SKImage? Decode(byte[] png)
+    {
+        try
+        {
+            using var bitmap = AssetDecodeGate.DecodeScaled(png, PreviewMaxDimension);
+            return bitmap is null ? null : SKImage.FromBitmap(bitmap);
+        }
+        catch (ArgumentException) { return null; }
     }
 
     public bool OnPadButton(PadButton button)

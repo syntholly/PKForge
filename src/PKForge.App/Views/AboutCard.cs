@@ -5,7 +5,7 @@ using SkiaSharp;
 namespace PKForge.App.Views;
 
 /// <summary>What the About card shows.</summary>
-internal sealed record AboutScene(SKImage? Logo, string Version);
+internal sealed record AboutScene(string Version);
 
 /// <summary>
 /// The About window as the app's other menus: the title on a slanted plate over the card's edge,
@@ -26,20 +26,32 @@ internal static class AboutCard
     internal static string Version =>
         $"v{AppInfo.Current.VersionString}{(AppInfo.Current.PackageName?.EndsWith(".debug", StringComparison.OrdinalIgnoreCase) == true ? " · diagnostic" : "")}";
 
-    private static readonly Dictionary<string, SKImage?> Drawn = [];
-
     /// <summary>The logo pixel for pixel as it was drawn, nothing around it.</summary>
     internal static SKImage? Drawing()
     {
-        if (Drawn.TryGetValue(T.Id, out var image)) return image;
-        using var file = ThemeLogo.Png() is { } png ? SKBitmap.Decode(png) : null;
-        if (file is null) return null;
+        var id = T.Id;
+        return Drawing(id) ?? PackageAssetCache.Get(
+            "about-logo:fallback",
+            "ui/logo.png",
+            static bytes => CropLogo(bytes));
+    }
+
+    private static SKImage? Drawing(string id) => PackageAssetCache.Get(
+        "about-logo:" + id,
+        $"ui/logo/{id}.png",
+        static bytes => CropLogo(bytes));
+
+    private static SKImage? CropLogo(byte[] bytes)
+    {
+        using var file = SKBitmap.Decode(bytes);
+        if (file is null || file.Width < 4 || file.Height < 4) return null;
         // The file holds each of its pixels four times over.
         using var small = new SKBitmap(file.Width / 4, file.Height / 4);
         for (var y = 0; y < small.Height; y++)
             for (var x = 0; x < small.Width; x++) small.SetPixel(x, y, file.GetPixel(x * 4 + 2, y * 4 + 2));
         using var whole = SKImage.FromBitmap(small);
-        return Drawn[T.Id] = Kit.SubsetOf(whole, StoragePaint.OpaqueBounds(small, new SKRectI(0, 0, small.Width, small.Height)));
+        var bounds = StoragePaint.OpaqueBounds(small, new SKRectI(0, 0, small.Width, small.Height));
+        return bounds.IsEmpty ? null : Kit.SubsetOf(whole, bounds);
     }
 
     /// <summary>Paints the card; returns it and the legend's keys, in pixels.</summary>
@@ -63,7 +75,7 @@ internal static class AboutCard
 
         // The logo, big and straight, with the project's address under it.
         var logoBox = SKRect.Create(card.Left + 55, card.Top + 124, Logo, Logo);
-        if (scene.Logo is { } logo)
+        if (Drawing() is { } logo)
             c.DrawImage(logo, logoBox, new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
         const string link = Site;
         SummaryInk.Draw(c, link, logoBox.MidX - SummaryInk.Width(link, LinkSize) / 2, SummaryInk.Center(card.Top + 544, LinkSize), LinkSize, T.Rim);

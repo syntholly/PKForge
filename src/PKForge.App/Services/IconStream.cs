@@ -9,4 +9,8 @@ public sealed class IconStream(byte[] bytes) : MemoryStream(bytes, writable: fal
     protected override void Dispose(bool disposing) => Position = 0;
 
     public static ImageSource Source(Func<byte[]> bytes) => ImageSource.FromStream(() => new IconStream(bytes()));
+
+    public static ImageSource Source(Func<CancellationToken, Task<byte[]>> bytes) =>
+        ImageSource.FromStream(async cancellationToken =>
+            new MemoryStream(await bytes(cancellationToken).ConfigureAwait(false), writable: false));
 }

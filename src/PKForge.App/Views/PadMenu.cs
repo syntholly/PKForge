@@ -122,19 +122,11 @@ public sealed partial class PadMenu : IPadHandler, IPadSounds
         lock (Icons)
         {
             if (Icons.TryGetValue(name, out var cached)) return cached;
-            SKImage? image = null;
-            try
-            {
-                var png = PksmIcons.GetPng(name, PksmIcons.IsNative(name) ? PksmIcons.Native : name == "illegal" ? PksmIcons.Bad : PksmIcons.Cyan);
-                using var bitmap = SKBitmap.Decode(png);
-                if (bitmap is not null)
-                {
-                    var bounds = StoragePaint.OpaqueBounds(bitmap, new SKRectI(0, 0, bitmap.Width, bitmap.Height));
-                    using var whole = SKImage.FromBitmap(bitmap);
-                    image = Kit.SubsetOf(whole, bounds.IsEmpty ? new SKRectI(0, 0, bitmap.Width, bitmap.Height) : bounds);
-                }
-            }
-            catch (Exception) { image = null; }
+            var tint = PksmIcons.IsNative(name) ? PksmIcons.Native : name == "illegal" ? PksmIcons.Bad : PksmIcons.Cyan;
+            if (PksmIcons.Bitmap(name, tint) is not { } bitmap) return null;
+            var bounds = StoragePaint.OpaqueBounds(bitmap, new SKRectI(0, 0, bitmap.Width, bitmap.Height));
+            using var whole = SKImage.FromBitmap(bitmap);
+            var image = Kit.SubsetOf(whole, bounds.IsEmpty ? new SKRectI(0, 0, bitmap.Width, bitmap.Height) : bounds);
             Icons[name] = image;
             return image;
         }

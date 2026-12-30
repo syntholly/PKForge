@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using PKForge.App.Services;
 using PKForge.Chrome;
 using SkiaSharp;
 
@@ -412,32 +413,23 @@ internal sealed partial class GiftCloth
         });
     }
 
-    private static readonly ConcurrentDictionary<string, SKImage?> Icons = new(StringComparer.Ordinal);
-
     /// <summary>One of the artist's icons at its own size, as a mask to colour; null when there is none.</summary>
-    public static SKImage? IconOf(string name)
-    {
-        if (Icons.TryGetValue(name, out var known)) return known;
-        SKImage? image = null;
-        try
+    public static SKImage? IconOf(string name) => PackageAssetCache.Get(
+        "gift-mask:" + name,
+        $"ui/pksm/{name}.png",
+        static bytes =>
         {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/pksm/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            if (bitmap is not null)
-            {
-                // The files are enlarged six times; their own pixels are what is drawn.
-                var by = bitmap.Width == 96 ? 6 : 1;
-                using var own = new SKBitmap(new SKImageInfo(bitmap.Width / by, bitmap.Height / by, SKColorType.Alpha8, SKAlphaType.Premul));
-                var bytes = own.GetPixelSpan();
-                for (var y = 0; y < own.Height; y++)
-                    for (var x = 0; x < own.Width; x++)
-                        bytes[y * own.RowBytes + x] = bitmap.GetPixel(x * by + by / 2, y * by + by / 2).Alpha;
-                image = SKImage.FromBitmap(own);
-            }
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { }
-        return Icons.GetOrAdd(name, image);
-    }
+            using var bitmap = SKBitmap.Decode(bytes);
+            if (bitmap is null) return null;
+            // The files are enlarged six times; their own pixels are what is drawn.
+            var by = bitmap.Width == 96 ? 6 : 1;
+            using var own = new SKBitmap(new SKImageInfo(bitmap.Width / by, bitmap.Height / by, SKColorType.Alpha8, SKAlphaType.Premul));
+            var pixels = own.GetPixelSpan();
+            for (var y = 0; y < own.Height; y++)
+                for (var x = 0; x < own.Width; x++)
+                    pixels[y * own.RowBytes + x] = bitmap.GetPixel(x * by + by / 2, y * by + by / 2).Alpha;
+            return SKImage.FromBitmap(own);
+        });
 
     public void Icon(string name, float x, float y, SKColor c)
     {

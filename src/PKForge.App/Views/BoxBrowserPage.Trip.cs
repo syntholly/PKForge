@@ -262,11 +262,11 @@ public sealed partial class BoxBrowserPage
         try
         {
             var path = save is null ? await GameArt.GetIconAsync(game) : await GameArt.GetIconAsync(save) ?? await GameArt.GetIconAsync(game);
-            return path is null ? null : await Task.Run(() =>
+            return path is null ? null : await AssetDecodeGate.RunAsync(() =>
             {
                 using var bitmap = SKBitmap.Decode(path);
                 return bitmap is null ? null : SKImage.FromBitmap(bitmap);
-            });
+            }).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
     }

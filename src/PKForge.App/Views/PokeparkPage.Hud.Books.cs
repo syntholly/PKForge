@@ -243,12 +243,12 @@ public sealed partial class PokeparkPage
             if (kept.TryGetValue(photo.Path, out var known)) return known;
             var key = (thumb ? "s" : "w") + photo.Path;
             if (!_reading.Add(key)) return null;
-            _ = Task.Run(() =>
+            _ = Task.Run(async () =>
             {
                 SKImage? made = null;
                 try
                 {
-                    using var whole = SKBitmap.Decode(photo.Path);
+                    using var whole = await AssetDecodeGate.RunAsync(() => SKBitmap.Decode(photo.Path)).ConfigureAwait(false);
                     if (whole is not null && thumb)
                     {
                         using var small = whole.Resize(new SKImageInfo(256, 256 * whole.Height / Math.Max(1, whole.Width)), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));

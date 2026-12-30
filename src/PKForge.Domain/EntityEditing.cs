@@ -57,6 +57,10 @@ public interface ISaveEngineSession : IDisposable
     /// lists misname Gen 1-4 ids (Rare Candy et al); this is per-context truth.</summary>
     IReadOnlyList<string> GetItemNames();
 
+    /// <summary>The move taught by one of this game's TM/HM/TR items, or null when the
+    /// engine has no reliable machine table for this game.</summary>
+    MachineMoveInfo? GetMachineMove(int itemId) => null;
+
     /// <summary>Names for the held-item ids <see cref="EntityDetail.HeldItem"/> and the slot
     /// summaries carry. The game's own table, except for an engine that bridges held items to
     /// PKHeX's modern ids (the CFRU hacks) while its bag keeps the ROM's.</summary>

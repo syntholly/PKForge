@@ -145,7 +145,7 @@ public static class InfoPickers
     /// hold come first; a filter chip flips to every item (HaX starts there).
     /// </summary>
     public static Task<PickItem?> ShowHeldItemsAsync(Grid host, string title, IGameDataService data, ISaveEngineSession? session,
-        int? current, Func<int, string?> iconFor)
+        int? current, Func<int, string?> iconFor, string? fallbackIcon = null)
     {
         // The open game's own item table: held items are stored in its id space, and Gen 1-3
         // number items differently from the modern table, so labels and the id written back
@@ -160,7 +160,11 @@ public static class InfoPickers
         {
             if (names[id].Length == 0) continue;
             var description = DexFacts.Item(names[id]);
-            rows.Add(new PickItem(id, names[id], iconFor(id), Blank(description)) { Muted = legal.Count > 0 && !legal.Contains(id) });
+            rows.Add(new PickItem(id, names[id], iconFor(id), Blank(description))
+            {
+                FallbackIconPath = fallbackIcon,
+                Muted = legal.Count > 0 && !legal.Contains(id),
+            });
         }
         // Holdable first, in the game's id order (it groups balls, berries, plates…).
         items.AddRange(rows.OrderBy(r => r.Muted ? 1 : 0));

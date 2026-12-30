@@ -102,7 +102,7 @@ public sealed class PokeparkService(IBankService bank, ISaveSessionService saves
     private const string AutoFillSuppressedKey = "pkforge.pokepark.autofill-suppressed.v1";
     public const int MaximumResidents = ParkLife.MostResidents;
 
-    /// <summary>Called once at app startup. Opening the park never chooses new residents.</summary>
+    /// <summary>Called when the park first needs residents. Opening it never chooses residents again after initialization.</summary>
     public void EnsureInitialized()
     {
         lock (_initializationGate)

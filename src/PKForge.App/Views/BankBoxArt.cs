@@ -87,12 +87,20 @@ public static class BankBoxArt
         _ = Task.Run(async () =>
         {
             SKBitmap? bitmap = null;
+            var average = Pksm.BoxWallpapers[0];
             try
             {
                 await using var stream = await FileSystem.OpenAppPackageFileAsync($"wallpapers/{asset}.png").ConfigureAwait(false);
-                bitmap = SKBitmap.Decode(stream);
+                using var copy = new MemoryStream();
+                await stream.CopyToAsync(copy).ConfigureAwait(false);
+                var bytes = copy.ToArray();
+                (bitmap, average) = await AssetDecodeGate.RunAsync<(SKBitmap? Bitmap, SKColor Average)>(() =>
+                {
+                    var read = SKBitmap.Decode(bytes);
+                    return read is null ? ((SKBitmap?)null, Pksm.BoxWallpapers[0]) : (read, Average(read));
+                }).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
             {
                 // Missing asset: the flat keeps standing in.
             }
@@ -102,7 +110,7 @@ public static class BankBoxArt
                 Loading.Remove(asset, out waiters);
                 bitmap?.SetImmutable();
                 Pictures[asset] = bitmap;
-                if (bitmap is not null) Averages[asset] = Average(bitmap);
+                if (bitmap is not null) Averages[asset] = average;
             }
             MainThread.BeginInvokeOnMainThread(() => { foreach (var waiter in waiters ?? []) waiter(); });
         });

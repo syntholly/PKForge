@@ -22,6 +22,7 @@ public sealed partial class BoxBrowserPage
         private readonly Dictionary<(string Pouch, int Item), int> _pendingCounts = [];
         private readonly SemaphoreSlim _pendingWriteGate = new(1, 1);
         private readonly Dictionary<string, ItemLore?> _lore = new(StringComparer.Ordinal);
+        private readonly Dictionary<int, MachineMoveInfo?> _machineMoves = [];
         private int _pendingRevision;
         private IReadOnlyList<BagPouch> _bag = [];
         private string _status = "", _query = "", _sought = "";
@@ -60,9 +61,38 @@ public sealed partial class BoxBrowserPage
         private BagPouch Pouch => _bag[_page];
 
         /// <summary>What the pouch shows: all of it, or what was searched for.</summary>
-        private IReadOnlyList<BagItem> Items => _sought.Length == 0 ? Pouch.Items : [.. Pouch.Items.Where(x => SpritePack.Letters(ItemName(x.Id)).Contains(SpritePack.Letters(_sought), StringComparison.Ordinal))];
+        private IReadOnlyList<BagItem> Items => _sought.Length == 0 ? Pouch.Items : [.. Pouch.Items.Where(item =>
+            SpritePack.Letters(ItemName(item.Id)).Contains(SpritePack.Letters(_sought), StringComparison.Ordinal)
+            || MachineMove(item.Id) is { } move && SpritePack.Letters(move.MoveName).Contains(SpritePack.Letters(_sought), StringComparison.Ordinal))];
 
         private string ItemName(int id) => id >= 0 && id < _itemNames.Count && _itemNames[id].Length > 0 ? _itemNames[id] : $"#{id}";
+
+        private MachineMoveInfo? MachineMove(int id)
+        {
+            if (_machineMoves.TryGetValue(id, out var known)) return known;
+            var move = Session.GetMachineMove(id);
+            _machineMoves[id] = move;
+            return move;
+        }
+
+        private MachineMoveInfo? MachineMove(ItemBankOffer offer) => offer.Place is { } place
+            ? MachineMove(place.ItemId)
+            : Engine.MachineMoveService.ForBank(offer.Entry.Key,
+                offer.Entry.Origins.Count > 0 ? offer.Entry.Origins[^1].Game : null);
+
+        private MachineMoveInfo? SelectedMachine()
+        {
+            if (!_adding) return Chosen is { } held ? MachineMove(held.Id) : null;
+            if (!_fromBank) return At("a") is { } index && index < _catalog.Count ? MachineMove(_catalog[index]) : null;
+            return At("a") is { } offerIndex && offerIndex < _offers.Count ? MachineMove(_offers[offerIndex]) : null;
+        }
+
+        private static string MachineNote(MachineMoveInfo machine)
+        {
+            var move = machine.Move;
+            var numbers = $"Ref Pow {InfoKit.Power(move.Power)} · Ref Acc {InfoKit.Accuracy(move.Accuracy)} · PP {move.PP}";
+            return $"{machine.MachineName} teaches {machine.MoveName}.\n{TypeFacts.Name(move.Type)} · {TypeFacts.CategoryName(move.Category)} · {numbers}";
+        }
 
         private string OfferName(ItemBankOffer offer) => offer.Place is { } place ? ItemName(place.ItemId) : offer.Entry.Name;
 
@@ -184,6 +214,7 @@ public sealed partial class BoxBrowserPage
         {
             var name = OnName();
             var looked = name is null ? null : _lore.GetValueOrDefault(name);
+            var machine = SelectedMachine();
             var title = BagPouchLooks.Of(Pouch.Name).Title;
             var total = Pouch.Items.Sum(Count);
             var facts = new List<(string, string)>();
@@ -194,10 +225,15 @@ public sealed partial class BoxBrowserPage
                 Title = _adding ? _fromBank ? "Item Bank" : "Add an item" : title,
                 Aside = _adding ? _fromBank ? title : $"{title}, {_catalog.Count} kinds" : Pouch.Items.Count == 0 ? "" : $"{Pouch.Items.Count} {(Pouch.Items.Count == 1 ? "kind" : "kinds")}, {total:N0} in all",
                 Item = name, Emblem = name is null ? _pages[_page].Icon : null, Name = name ?? title,
-                Note = NoteOf(looked), Facts = facts,
-                Told = _status.Length > 0 ? _status : scene.Told, More = _status.Length > 0 ? "" : scene.More.Length == 0 && looked?.FirstSeen is { } first ? $"first seen in {first}." : scene.More,
+                Note = machine is null ? NoteOf(looked) : MachineNote(machine), Facts = facts,
+                Told = _status.Length > 0 ? _status : scene.Told,
+                More = _status.Length > 0 ? "" : machine is not null ? ReferenceEffect(machine.Move.Effect) : scene.More.Length == 0 && looked?.FirstSeen is { } first ? $"first seen in {first}." : scene.More,
             };
         }
+
+        private static string ReferenceEffect(string effect) => string.IsNullOrWhiteSpace(effect)
+            ? "No reference description available."
+            : $"Reference effect: {effect}";
 
         /// <summary>What it does, and who may carry one. Where it began is here too by touch, which has no key bar.</summary>
         private string NoteOf(ItemLore? lore)
@@ -240,7 +276,7 @@ public sealed partial class BoxBrowserPage
         /// <summary>What the item is for, asked once.</summary>
         private async void Study()
         {
-            if (OnName() is not { } name || !_lore.TryAdd(name, null)) return;
+            if (OnName() is not { } name || ItemBankKeys.IsMachineName(name) || SelectedMachine() is not null || !_lore.TryAdd(name, null)) return;
             try { _lore[name] = await ItemLoreSource.GetAsync(name); }
             catch (Exception error)
             {
@@ -342,9 +378,10 @@ public sealed partial class BoxBrowserPage
         {
             var needle = SpritePack.Letters(_query);
             bool Fits(string name) => needle.Length == 0 || SpritePack.Letters(name).Contains(needle, StringComparison.Ordinal);
+            bool FitsMove(int id) => MachineMove(id) is { } move && Fits(move.MoveName);
             (_catalog, _offers) = ([], []);
             if (!_fromBank)
-                _catalog = [.. Session.GetPouchLegalItems(Pouch.Name).Where(id => id < _itemNames.Count && _itemNames[id].Length > 0 && Fits(_itemNames[id]))
+                _catalog = [.. Session.GetPouchLegalItems(Pouch.Name).Where(id => id < _itemNames.Count && _itemNames[id].Length > 0 && (Fits(_itemNames[id]) || FitsMove(id)))
                     .OrderBy(id => _itemNames[id], StringComparer.CurrentCultureIgnoreCase)];
             else if (_bankStore is not null)
             {
@@ -352,7 +389,7 @@ public sealed partial class BoxBrowserPage
                 {
                     var places = Engine.ItemBankService.Places(Session);
                     _offers = [.. ItemBankOffers.ForPouch(_bankStore.Read(), Pouch.Name, Engine.ItemBankService.Family(Session), key => places.GetValueOrDefault(key))
-                        .Where(offer => Fits(OfferName(offer)))];
+                        .Where(offer => Fits(OfferName(offer)) || MachineMove(offer) is { } move && Fits(move.MoveName))];
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
                 {

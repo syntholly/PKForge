@@ -244,16 +244,18 @@ public sealed partial class PokeparkPage
     {
         if (_moreAsked) return;
         _moreAsked = true;
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
-            var steps = WidgetPicture("walker");
-            var made = new MorePictures(WalkerWindow.Portrait(steps), WidgetPicture("live_park"), WidgetPicture("egg"), steps);
+            var steps = await WidgetPictureAsync("walker").ConfigureAwait(false);
+            var park = await WidgetPictureAsync("live_park").ConfigureAwait(false);
+            var egg = await WidgetPictureAsync("egg").ConfigureAwait(false);
+            var made = new MorePictures(await WalkerWindow.PortraitAsync(steps).ConfigureAwait(false), park, egg, steps);
             lock (_renderGate) { _morePictures = made; _sheetUntil = Clock + 100; }
         });
     }
 
     /// <summary>The picture Android's own widget list shows.</summary>
-    private static SKImage? WidgetPicture(string name)
+    private static async Task<SKImage?> WidgetPictureAsync(string name)
     {
 #if ANDROID
         try
@@ -263,11 +265,12 @@ public sealed partial class PokeparkPage
                 "walker" => Resource.Drawable.walker_widget_preview_image, "egg" => Resource.Drawable.egg_widget_preview_image, _ => Resource.Drawable.live_park_widget_preview_image,
             };
             using var stream = Android.App.Application.Context.Resources?.OpenRawResource(id);
-            using var bitmap = stream is null ? null : SKBitmap.Decode(stream);
+            using var bitmap = stream is null ? null : await AssetDecodeGate.RunAsync(() => SKBitmap.Decode(stream)).ConfigureAwait(false);
             return bitmap is null ? null : SKImage.FromBitmap(bitmap);
         }
         catch (Exception error) when (error is IOException or Android.Content.Res.Resources.NotFoundException) { AppLog.Warn("pokepark", error.Message); return null; }
 #else
+        await Task.CompletedTask.ConfigureAwait(false);
         return null;
 #endif
     }

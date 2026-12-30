@@ -37,12 +37,14 @@ internal sealed partial class GameCard
     {
         var row = _model.Library.RowOf(_save.DocumentId);
         var others = row is null ? 0 : _model.Library.SameGame(row).Count;
+        var otherGames = row is null ? 0 : _model.Library.OtherGames(row).Count;
         var chosen = _action < _actions.Count ? _actions[_action].Word : null;
         var list = new List<CardAction>();
         if (_ofBlade) list.Add(new("Its card", "", "game", () => Go(GameCardFace.Main)));
         list.Add(new("Take a snapshot", "", "kept", () => Run(SnapshotAsync), "Y", ("A snapshot", "is a restore point that you name")));
         if (!_unread) list.Add(new("What changed", _headline ?? "", "records", OpenChanged, Told: ("Since", "the last restore point")));
         if (others > 0 && !_unread) list.Add(new("Compare", $"{Numeral(others)} other {(others == 1 ? "save" : "saves")}", "range", () => Run(CompareAsync)));
+        if (otherGames > 0 && !_unread) list.Add(new("Compare games", $"{Numeral(otherGames)} other {(otherGames == 1 ? "title" : "titles")}", "range", () => Run(CompareGamesAsync)));
         list.Add(new("Copy it to a folder", "", "folder", () => Run(() => row is null ? Task.CompletedTask : _model.Library.ExportAsync(row))));
         if (_reading is null && _save.Generation <= 5 && !_unread || _reading?.Shapes is { Count: > 0 })
             list.Add(new("For another emulator", _reading?.Shapes is { } shapes ? shapes.Count == 1 ? EmulatorOf(shapes[0]) : shapes.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) : "", "send",
@@ -127,12 +129,15 @@ internal sealed partial class GameCard
     /// <summary>Beside the other saves of the game: L and R there go from one to the next.</summary>
     private Task CompareAsync() => CompareAsync(_save, null);
 
+    /// <summary>Beside every other linked game, with each game's progress shown on its own scale.</summary>
+    private Task CompareGamesAsync() => CompareAsync(_save, null, acrossGames: true);
+
     /// <summary>Two saves as two wheels. Every comparison the card makes goes through here.</summary>
     /// <param name="second">Whom it opens beside; null: the first of the others.</param>
-    private async Task CompareAsync(DetectedSave first, DetectedSave? second)
+    private async Task CompareAsync(DetectedSave first, DetectedSave? second, bool acrossGames = false)
     {
         if (_model.Library.RowOf(first.DocumentId) is not { } mine) return;
-        var others = _model.Library.SameGame(mine).ToList();
+        var others = (acrossGames ? _model.Library.OtherGames(mine) : _model.Library.SameGame(mine)).ToList();
         if (second is not null && _model.Library.RowOf(second.DocumentId) is { } wanted)
         {
             others.RemoveAll(row => row.Entry.Save.DocumentId == second.DocumentId);

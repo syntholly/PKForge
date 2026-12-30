@@ -114,6 +114,15 @@ internal sealed class TouchScroller
 
     public void Stop() => _fling?.Stop();
 
+    /// <summary>Stops scrolling and its thumb fade when the owning view closes.</summary>
+    public void Suspend()
+    {
+        Stop();
+        _fade?.Stop();
+        _finger = null;
+        _pressing = _dragging = HoldingThumb = false;
+    }
+
     /// <summary>True while the list still glides after a flick.</summary>
     public bool Gliding => _fling is { IsRunning: true };
 

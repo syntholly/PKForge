@@ -38,13 +38,21 @@ internal static class CardPictures
     private const int Colors = 56;
     /// <summary>How many of the large pictures are held at once.</summary>
     private const int Held = 8;
+    /// <summary>Maximum card-size covers and logos kept; active pages retain their own references.</summary>
+    private const int MaxCachedPictures = 192;
+    /// <summary>Maximum working side on a handheld; the displayed crop never uses more detail.</summary>
+    private const int MaxArtSide = 1024;
+    private const long MaxCachedPixelBytes = 24L * 1024 * 1024;
 
     private readonly record struct Wanted(GameArtKind Kind, CardGame Game, int Width, int Height, bool Pixel, int Version);
 
     private static readonly Lock Gate = new();
     private static readonly Dictionary<Wanted, CardPicture?> Made = [];
     private static readonly HashSet<Wanted> Making = [];
+    private static readonly Dictionary<Wanted, AssetDecodePriority> DecodePriorities = [];
     private static readonly List<Wanted> Banners = [];
+    private static readonly Queue<Wanted> Eviction = new();
+    private static long _cachedPixelBytes;
     private static int _version;
     private static ICustomGameArtStore? _followed;
 
@@ -65,6 +73,7 @@ internal static class CardPictures
         if (string.IsNullOrEmpty(game.Label) && game.OwnKey is null) { none = true; return null; }
         Follow();
         var wanted = new Wanted(kind, game, width, height, PixelArt.On, game.OwnKey is null ? 0 : Volatile.Read(ref _version));
+        var priority = FrameInvalidator.Painting is null ? AssetDecodePriority.Interactive : AssetDecodePriority.Visible;
         lock (Gate)
         {
             if (Made.TryGetValue(wanted, out var known))
@@ -73,7 +82,13 @@ internal static class CardPictures
                 if (kind == GameArtKind.Hero && known is not null) { Banners.Remove(wanted); Banners.Add(wanted); }
                 return known;
             }
-            if (!Making.Add(wanted)) return null;
+            if (!Making.Add(wanted))
+            {
+                if (DecodePriorities.TryGetValue(wanted, out var queued) && (int)priority < (int)queued)
+                    DecodePriorities[wanted] = priority;
+                return null;
+            }
+            DecodePriorities[wanted] = priority;
         }
         _ = MakeAsync(wanted, ready);
         return null;
@@ -90,21 +105,26 @@ internal static class CardPictures
     private static async Task MakeAsync(Wanted wanted, Action ready)
     {
         CardPicture? made = null;
-        try { made = await Task.Run(() => ReadAsync(wanted)); }
+        try { made = await ReadAsync(wanted); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
             AppLog.Warn("card", $"A picture of {wanted.Game.Label} could not be read: {error.Message}");
         }
         lock (Gate)
         {
-            Made[wanted] = made;
             Making.Remove(wanted);
+            DecodePriorities.Remove(wanted);
+            Made[wanted] = made;
+            _cachedPixelBytes += PixelBytes(made);
             if (wanted.Kind == GameArtKind.Hero && made is not null)
             {
+                Banners.Remove(wanted);
                 Banners.Add(wanted);
                 // The oldest is let go; a page that still draws it keeps it alive until it is done.
-                for (; Banners.Count > Held; Banners.RemoveAt(0)) Made.Remove(Banners[0]);
+                while (Banners.Count > Held) DropCached(Banners[0]);
             }
+            else Eviction.Enqueue(wanted);
+            TrimCache(wanted);
         }
         ready();
     }
@@ -117,18 +137,31 @@ internal static class CardPictures
             GameArtKind.Hero => GameArt.GetHeroAsync(label),
             GameArtKind.Logo => GameArt.GetLogoAsync(label),
             _ => GameArt.GetIconAsync(label),
-        }));
+        }).ConfigureAwait(false));
         if (path is null) return null;
-        using var read = SKBitmap.Decode(path);
-        if (read is null) return null;
-        using var whole = read.ColorType == SKColorType.Rgba8888 && read.AlphaType == SKAlphaType.Premul ? null : read.Copy(SKColorType.Rgba8888);
-        var source = whole ?? read;
-        return wanted.Kind switch
+        var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+        return await AssetDecodeGate.RunWithPriorityAsync<CardPicture?>(() =>
         {
-            GameArtKind.Hero => Hero(source, wanted, own is null ? HeroFocus.Of(wanted.Game.Label) : .5f),
-            GameArtKind.Logo => Logo(source, wanted),
-            _ => Cover(source, wanted),
-        };
+            var fine = wanted.Kind switch
+            {
+                GameArtKind.Hero => wanted.Pixel ? 1 : 2,
+                _ => 3,
+            };
+            var maxDimension = (int)Math.Clamp((long)Math.Max(wanted.Width, wanted.Height) * fine, 1, MaxArtSide);
+            using var read = AssetDecodeGate.DecodeScaled(bytes, maxDimension);
+            if (read is null) return null;
+            using var whole = read.ColorType == SKColorType.Rgba8888 && read.AlphaType == SKAlphaType.Premul ? null : read.Copy(SKColorType.Rgba8888);
+            var source = whole ?? read;
+            return wanted.Kind switch
+            {
+                GameArtKind.Hero => Hero(source, wanted, own is null ? HeroFocus.Of(wanted.Game.Label) : .5f),
+                GameArtKind.Logo => Logo(source, wanted),
+                _ => Cover(source, wanted),
+            };
+        }, () =>
+        {
+            lock (Gate) return DecodePriorities.GetValueOrDefault(wanted, AssetDecodePriority.Interactive);
+        }).ConfigureAwait(false);
     }
 
     private static CardPicture Hero(SKBitmap source, Wanted wanted, float focus)
@@ -136,10 +169,12 @@ internal static class CardPictures
         var grow = MathF.Max(wanted.Height / (float)source.Height, wanted.Width / (float)source.Width);
         // On the art grid in the Pixel look; twice as fine in the Smooth one, which is drawn soft.
         var fine = wanted.Pixel ? 1 : 2;
-        var (w, h) = ((int)MathF.Ceiling(source.Width * grow * fine), (int)MathF.Ceiling(source.Height * grow * fine));
+        var reduction = MathF.Min(1, MaxArtSide / MathF.Max(source.Width * grow * fine, source.Height * grow * fine));
+        var (w, h) = (Math.Max(1, (int)MathF.Ceiling(source.Width * grow * fine * reduction)),
+            Math.Max(1, (int)MathF.Ceiling(source.Height * grow * fine * reduction)));
         using var sized = Fit(source, source.Info.Rect, w, h);
         if (wanted.Pixel) Reduce(sized);
-        return new CardPicture(SKImage.FromBitmap(sized), 1f / fine, focus);
+        return new CardPicture(SKImage.FromBitmap(sized), 1f / (fine * reduction), focus);
     }
 
     private static void Reduce(SKBitmap bitmap)
@@ -154,9 +189,11 @@ internal static class CardPictures
     {
         var fine = wanted.Pixel ? 1 : 3;
         var side = Math.Max(source.Width, source.Height);
-        var (w, h) = (Math.Max(1, source.Width * wanted.Width * fine / side), Math.Max(1, source.Height * wanted.Width * fine / side));
+        var reduction = MathF.Min(1, MaxArtSide / (wanted.Width * (float)fine));
+        var (w, h) = (Math.Max(1, (int)MathF.Ceiling(source.Width * wanted.Width * fine * reduction / side)),
+            Math.Max(1, (int)MathF.Ceiling(source.Height * wanted.Width * fine * reduction / side)));
         using var sized = Fit(source, source.Info.Rect, w, h);
-        return new CardPicture(SKImage.FromBitmap(sized), 1f / fine, .5f);
+        return new CardPicture(SKImage.FromBitmap(sized), 1f / (fine * reduction), .5f);
     }
 
     /// <summary>Logos are drawn as fine as the screen in both looks: their letters would not survive the grid.</summary>
@@ -164,9 +201,54 @@ internal static class CardPictures
     {
         var drawn = StoragePaint.OpaqueBounds(source, source.Info.Rect, 8);
         if (drawn.IsEmpty) return null;
-        var k = MathF.Min(wanted.Width * 3f / drawn.Width, wanted.Height * 3f / drawn.Height);
-        using var sized = Fit(source, drawn, Math.Max(1, (int)(drawn.Width * k)), Math.Max(1, (int)(drawn.Height * k)));
-        return new CardPicture(SKImage.FromBitmap(sized), 1 / 3f, .5f);
+        const int fine = 3;
+        var k = MathF.Min(wanted.Width * fine / drawn.Width, wanted.Height * fine / drawn.Height);
+        var reduction = MathF.Min(1, MaxArtSide / MathF.Max(drawn.Width * k, drawn.Height * k));
+        using var sized = Fit(source, drawn,
+            Math.Max(1, (int)MathF.Ceiling(drawn.Width * k * reduction)),
+            Math.Max(1, (int)MathF.Ceiling(drawn.Height * k * reduction)));
+        return new CardPicture(SKImage.FromBitmap(sized), 1 / (fine * reduction), .5f);
+    }
+
+    private static long PixelBytes(CardPicture? picture) => picture is null ? 0
+        : Math.Min((long)picture.Image.Width * picture.Image.Height * 4, MaxCachedPixelBytes + 1);
+
+    private static void DropCached(Wanted wanted)
+    {
+        if (Made.Remove(wanted, out var old)) _cachedPixelBytes = Math.Max(0, _cachedPixelBytes - PixelBytes(old));
+        Banners.Remove(wanted);
+    }
+
+    private static void TrimCache(Wanted keep)
+    {
+        while (Made.Count > MaxCachedPictures || _cachedPixelBytes > MaxCachedPixelBytes)
+        {
+            var removed = false;
+            var skipped = 0;
+            while (Eviction.TryDequeue(out var oldest))
+            {
+                if (oldest == keep)
+                {
+                    Eviction.Enqueue(oldest);
+                    if (++skipped >= Eviction.Count) break;
+                    continue;
+                }
+                if (!Made.ContainsKey(oldest)) continue;
+                DropCached(oldest);
+                removed = true;
+                break;
+            }
+            if (removed) continue;
+
+            for (var i = 0; i < Banners.Count; i++)
+            {
+                if (Banners[i] == keep) continue;
+                DropCached(Banners[i]);
+                removed = true;
+                break;
+            }
+            if (!removed) break; // One visible picture may be larger than the cache budget.
+        }
     }
 
     /// <summary>

@@ -1213,13 +1213,5 @@ internal sealed partial class SaveDial
         ("Diamond", ["...#...", "..###..", ".#####.", "#######", ".#####.", "..###..", "...#..."]),
     ];
 
-    private static readonly Dictionary<string, (SKImage Image, SKRectI Drawn)?> SmallPictures = new(StringComparer.Ordinal);
-
-    internal static (SKImage Image, SKRectI Drawn)? SmallPicture(string? path)
-    {
-        if (path is null) return null;
-        if (SmallPictures.TryGetValue(path, out var known)) return known;
-        using var bitmap = SKBitmap.Decode(path);
-        return SmallPictures[path] = bitmap is null ? null : (SKImage.FromBitmap(bitmap), ChipArt.Bounds(bitmap));
-    }
+    internal static RibbonArtImage? SmallPicture(string? asset) => AwardsEditor.RibbonImage(asset);
 }

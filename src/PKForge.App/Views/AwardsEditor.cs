@@ -1,8 +1,17 @@
+using System.Collections.Concurrent;
+using PKForge.App.Services;
 using PKForge.App.Theme;
+using PKForge.Chrome;
 using PKForge.Domain;
 using PKForge.Engine;
+using SkiaSharp;
 
 namespace PKForge.App.Views;
+
+internal sealed record RibbonArtImage(SKImage Image, SKRectI Drawn) : IAssetMemoryFootprint
+{
+    public long EstimatedMemoryBytes => (long)Image.Width * Image.Height * 4;
+}
 
 /// <summary>
 /// Cross-format Pokérus and ribbon editor. The engine reports exactly what the current
@@ -10,6 +19,8 @@ namespace PKForge.App.Views;
 /// </summary>
 public static class AwardsEditor
 {
+    private static readonly ConcurrentDictionary<string, Lazy<Task<string?>>> RibbonFiles = new(StringComparer.Ordinal);
+
     internal static async Task<bool> EditPokerusAsync(Grid host, ISaveEngineSession session, int box, int slot)
     {
         var current = session.GetPokerus(box, slot);
@@ -52,8 +63,9 @@ public static class AwardsEditor
     {
         var info = session.GetAffixedRibbon(box, slot);
         var items = new List<PickItem> { new(-1, "□ No title") };
-        items.AddRange(info.Choices.Select(r => new PickItem(r.Id, $"{(r.Id == info.SelectedIndex ? "✓" : "□")} {r.Name}",
-            RibbonIconPath($"Ribbon{(PKHeX.Core.RibbonIndex)r.Id}"))));
+        items.AddRange(await Task.WhenAll(info.Choices.Select(async ribbon =>
+            new PickItem(ribbon.Id, $"{(ribbon.Id == info.SelectedIndex ? "✓" : "□")} {ribbon.Name}",
+                await RibbonIconPathAsync($"Ribbon{(PKHeX.Core.RibbonIndex)ribbon.Id}")))));
         var picked = await PickerMenu.ShowAsync(host, "Select title", items);
         if (picked is null || picked.Id == info.SelectedIndex) return false;
 
@@ -61,27 +73,30 @@ public static class AwardsEditor
         return true;
     }
 
-    /// <summary>
-    /// A ribbon's bundled art as a file path, the form the pickers and Image load (a package
-    /// asset path is not a file on Android), under <see cref="RibbonEntry.ArtName"/>. Copied to
-    /// the cache once per sprite; null when the bundle has no art for it.
-    /// </summary>
-    internal static string? RibbonIconPath(string id, int maxValue = 1, int value = 0)
+    /// <summary>The package asset name used by Skia painters, which can load it asynchronously.</summary>
+    internal static string RibbonAssetPath(string id, int maxValue = 1, int value = 0) =>
+        $"ribbons/{RibbonEntry.ArtName(id, maxValue, value)}.png";
+
+    /// <summary>One decoded ribbon picture and its opaque bounds, shared by both save editors.</summary>
+    internal static RibbonArtImage? RibbonImage(string? asset) => string.IsNullOrEmpty(asset) ? null
+        : PackageAssetCache.Get("ribbon-art:" + asset, asset, static bytes =>
+        {
+            using var bitmap = SKBitmap.Decode(bytes);
+            return bitmap is null ? null : new RibbonArtImage(SKImage.FromBitmap(bitmap), ChipArt.Bounds(bitmap));
+        });
+
+    /// <summary>A picker's file path; package art is copied away from the UI thread once per ribbon.</summary>
+    internal static Task<string?> RibbonIconPathAsync(string id, int maxValue = 1, int value = 0)
     {
-        var name = RibbonEntry.ArtName(id, maxValue, value);
-        var cache = System.IO.Path.Combine(FileSystem.CacheDirectory, $"ribbon-{name}.png");
-        if (File.Exists(cache)) return cache;
-        try
-        {
-            using var asset = FileSystem.OpenAppPackageFileAsync($"ribbons/{name}.png").GetAwaiter().GetResult();
-            using var output = File.Create(cache);
-            asset.CopyTo(output);
-            return cache;
-        }
-        catch
-        {
-            return null;
-        }
+        var asset = RibbonAssetPath(id, maxValue, value);
+        return RibbonFiles.GetOrAdd(asset, static path => new Lazy<Task<string?>>(
+            () => CopyRibbonAsync(path), LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+    }
+
+    private static async Task<string?> CopyRibbonAsync(string asset)
+    {
+        try { return await AppPackage.PathOfAsync(asset).ConfigureAwait(false); }
+        catch (Exception error) when (error is not OutOfMemoryException) { return null; }
     }
 
     /// <summary>Medals after PKHeX's SuperTrainingEditor, kept legal: none on an egg or a Pokémon

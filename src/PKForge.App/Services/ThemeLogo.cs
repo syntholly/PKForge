@@ -1,4 +1,5 @@
 using PKForge.Chrome;
+using SkiaSharp;
 
 namespace PKForge.App.Services;
 
@@ -8,37 +9,20 @@ namespace PKForge.App.Services;
 /// </summary>
 public static class ThemeLogo
 {
-    private static readonly Dictionary<string, byte[]?> Pngs = [];
-
-    public static ImageSource? Source()
-    {
-        var png = Png(ColorTheme.Current.Id);
-        return png is null ? null : IconStream.Source(() => png);
-    }
+    public static ImageSource Source() => IconStream.Source(PngAsync);
 
     /// <summary>The logo's PNG in the current color scheme.</summary>
     public static byte[]? Png() => Png(ColorTheme.Current.Id);
 
-    private static byte[]? Png(string id)
-    {
-        if (Pngs.TryGetValue(id, out var cached)) return cached;
-        var png = Read($"ui/logo/{id}.png") ?? Read("ui/logo.png");
-        Pngs[id] = png;
-        return png;
-    }
+    private static byte[]? Png(string id) =>
+        PackageAssetCache.Get($"logo-bytes:{id}", $"ui/logo/{id}.png", static bytes => bytes)
+        ?? PackageAssetCache.Get("logo-bytes:fallback", "ui/logo.png", static bytes => bytes);
 
-    private static byte[]? Read(string path)
+    private static async Task<byte[]> PngAsync(CancellationToken cancellationToken)
     {
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync(path).GetAwaiter().GetResult();
-            using var copy = new MemoryStream();
-            stream.CopyTo(copy);
-            return copy.ToArray();
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException)
-        {
-            return null;
-        }
+        var id = ColorTheme.Current.Id;
+        var png = await PackageAssetCache.GetAsync($"logo-bytes:{id}", $"ui/logo/{id}.png", static bytes => bytes).WaitAsync(cancellationToken).ConfigureAwait(false);
+        png ??= await PackageAssetCache.GetAsync("logo-bytes:fallback", "ui/logo.png", static bytes => bytes).WaitAsync(cancellationToken).ConfigureAwait(false);
+        return png ?? [];
     }
 }

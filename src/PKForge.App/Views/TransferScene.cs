@@ -52,8 +52,15 @@ internal sealed class TransferScene : IDisposable
     {
         var plastic = SaveColors.For(save?.Identity?.ColorKey, generation).ToSKColor();
         SKBitmap? label = null;
-        try { if (save is not null && await GameArt.GetIconAsync(save).ConfigureAwait(false) is { } path) label = SKBitmap.Decode(path); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        try
+        {
+            if (save is not null && await GameArt.GetIconAsync(save).ConfigureAwait(false) is { } path)
+            {
+                var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+                label = await AssetDecodeGate.RunAsync<SKBitmap?>(() => SKBitmap.Decode(bytes)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
             // The cartridge's Poké Ball stands in.
         }

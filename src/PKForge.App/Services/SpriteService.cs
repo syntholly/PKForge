@@ -75,33 +75,50 @@ public interface ISpriteService
 public sealed class SpriteService : ISpriteService
 {
     private const int MaxCacheEntries = 1024;
+    private const long MaxCachePixelBytes = 32L * 1024 * 1024;
+    private const int MaxSpriteSide = 256;
     private readonly Dictionary<string, SKBitmap?> _cache = new(StringComparer.Ordinal);
     private readonly HashSet<string> _loading = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AssetDecodePriority> _decodePriorities = new(StringComparer.Ordinal);
+    private long _cachedPixelBytes;
     // A page and a window over it may wait for the same picture: each is told.
     private readonly Dictionary<string, List<Action>> _waiting = new(StringComparer.Ordinal);
 
     /// <summary>Under the gate: whoever asks is told once the picture is there. True for the first one, who loads it.</summary>
-    private bool Asks(string key, Action onLoaded)
+    private bool Asks(string key, Action onLoaded, AssetDecodePriority priority)
     {
+        if (!_decodePriorities.TryGetValue(key, out var queued) || (int)priority < (int)queued) _decodePriorities[key] = priority;
         if (!_waiting.TryGetValue(key, out var waiting)) _waiting[key] = waiting = [];
         if (waiting.Count < 64 && !waiting.Contains(onLoaded)) waiting.Add(onLoaded);
         return _loading.Add(key);
     }
 
+    private static AssetDecodePriority CallerPriority => FrameInvalidator.Painting is null
+        ? AssetDecodePriority.Interactive
+        : AssetDecodePriority.Visible;
+
+    private AssetDecodePriority PriorityOf(string key)
+    {
+        lock (_gate) return _decodePriorities.GetValueOrDefault(key, AssetDecodePriority.Interactive);
+    }
+
+    private Task<T> DecodeAsync<T>(string key, Func<T> decode) =>
+        AssetDecodeGate.RunWithPriorityAsync(decode, () => PriorityOf(key));
+
     private void Tell(string key)
     {
         List<Action>? waiting;
         lock (_gate)
+        {
+            _decodePriorities.Remove(key);
             if (!_waiting.Remove(key, out waiting)) return;
+        }
         foreach (var told in waiting) told();
     }
     private readonly Queue<string> _eviction = new();
     private readonly Lock _gate = new();
 
-    // Bounded concurrency: a burst of warm() calls (opening a full box, filling a
-    // living dex, a big bank deposit) must not spawn dozens of simultaneous decodes
-    // and starve the thread pool - that is what made navigation stutter.
-    private static readonly SemaphoreSlim DecodeGate = new(Math.Max(2, Environment.ProcessorCount - 1));
+    // Screen artwork decoders share AssetDecodeGate; this gate only bounds network requests.
     private static readonly SemaphoreSlim NetworkGate = new(4);
 
     /// <summary>Sprite decodes still in flight (diagnostics: a box is "settled" when none are).</summary>
@@ -130,6 +147,7 @@ public sealed class SpriteService : ISpriteService
     {
         ball = BallShown(ball);
         var key = $"ball-{ball}";
+        var priority = CallerPriority;
         var ready = false;
         lock (_gate)
         {
@@ -139,7 +157,7 @@ public sealed class SpriteService : ISpriteService
                 if (known is null) return;
                 ready = true;
             }
-            else if (!Asks(key, onLoaded)) return;
+            else if (!Asks(key, onLoaded, priority)) return;
         }
         if (ready) { onLoaded(); return; }
 
@@ -148,8 +166,8 @@ public sealed class SpriteService : ISpriteService
             SKBitmap? bitmap = null;
             try
             {
-                await using var stream = await FileSystem.OpenAppPackageFileAsync($"balls/_ball{ball}.png").ConfigureAwait(false);
-                bitmap = SKBitmap.Decode(stream);
+                var bytes = await ReadPackageAssetAsync($"balls/_ball{ball}.png").ConfigureAwait(false);
+                bitmap = await DecodeAsync(key, () => SKBitmap.Decode(bytes)).ConfigureAwait(false);
             }
             catch
             {
@@ -159,9 +177,7 @@ public sealed class SpriteService : ISpriteService
             {
                 _loading.Remove(key);
                 bitmap?.SetImmutable();
-                _cache[key] = bitmap;
-                _eviction.Enqueue(key);
-                TrimCache();
+                Store(key, bitmap);
             }
             Tell(key);
         });
@@ -172,6 +188,7 @@ public sealed class SpriteService : ISpriteService
     public void Warm(SpriteLook look, Action onLoaded)
     {
         var key = look.CacheKey;
+        var priority = CallerPriority;
         var ready = false;
         lock (_gate)
         {
@@ -181,38 +198,56 @@ public sealed class SpriteService : ISpriteService
                 if (known is null) return;
                 ready = true;
             }
-            else if (!Asks(key, onLoaded)) return;
+            else if (!Asks(key, onLoaded, priority)) return;
         }
         if (ready) { onLoaded(); return; }
 
         Task.Run(async () =>
         {
-            SKBitmap? bitmap;
-            await DecodeGate.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                bitmap = await LoadWithFallbackAsync(look).ConfigureAwait(false);
-            }
-            finally { DecodeGate.Release(); }
+            var bitmap = await LoadWithFallbackAsync(look, key).ConfigureAwait(false);
             lock (_gate)
             {
                 _loading.Remove(key);
                 // Read-only from here on: whatever draws it shares its pixels instead of keeping a copy.
                 bitmap?.SetImmutable();
-                _cache[key] = bitmap;
-                _eviction.Enqueue(key);
-                TrimCache();
+                Store(key, bitmap);
             }
             Tell(key);
         });
     }
 
-    /// <summary>Drops the oldest bitmaps past the cap. Caller holds <see cref="_gate"/>. Not disposed: the park
-    /// paints on its own threads and a Hall portrait may still read one; the finalizer frees it.</summary>
-    private void TrimCache()
+    /// <summary>Stores a bitmap and trims count and pixel memory. Caller holds <see cref="_gate"/>.</summary>
+    private void Store(string key, SKBitmap? bitmap)
     {
-        while (_cache.Count > MaxCacheEntries && _eviction.TryDequeue(out var oldest)) _cache.Remove(oldest);
+        if (_cache.TryGetValue(key, out var old)) _cachedPixelBytes -= PixelBytes(old);
+        _cache[key] = bitmap;
+        _cachedPixelBytes += PixelBytes(bitmap);
+        _eviction.Enqueue(key);
+        TrimCache(key);
     }
+
+    /// <summary>Drops old cached images, but leaves active pages' bitmap references alive.</summary>
+    private void TrimCache(string keepKey)
+    {
+        var skipped = 0;
+        while ((_cache.Count > MaxCacheEntries || _cachedPixelBytes > MaxCachePixelBytes) && _eviction.TryDequeue(out var oldest))
+        {
+            if (oldest == keepKey)
+            {
+                _eviction.Enqueue(oldest);
+                if (++skipped >= _eviction.Count) break;
+                continue;
+            }
+            if (_cache.Remove(oldest, out var removed))
+            {
+                _cachedPixelBytes -= PixelBytes(removed);
+                skipped = 0;
+            }
+        }
+    }
+
+    private static long PixelBytes(SKBitmap? bitmap) => bitmap is null ? 0
+        : Math.Min((long)bitmap.RowBytes * bitmap.Height, MaxCachePixelBytes + 1);
 
     public SpriteService() => ArtMemory.OnTrim(this, () =>
     {
@@ -220,6 +255,7 @@ public sealed class SpriteService : ISpriteService
         {
             _cache.Clear();
             _eviction.Clear();
+            _cachedPixelBytes = 0;
         }
     });
 
@@ -251,11 +287,12 @@ public sealed class SpriteService : ISpriteService
         sprite = null;
         var (path, cacheName) = VersionSprites.File(game, look);
         var key = "ver-" + cacheName;
+        var priority = CallerPriority;
         lock (_gate)
         {
             if (_cache.TryGetValue(key, out sprite)) return true;
             if (_versionRetryAfter.TryGetValue(key, out var after) && DateTime.UtcNow < after) return true;
-            if (!Asks(key, onLoaded)) return false;
+            if (!Asks(key, onLoaded, priority)) return false;
         }
 
         Task.Run(async () =>
@@ -272,8 +309,12 @@ public sealed class SpriteService : ISpriteService
                     await NetworkGate.WaitAsync().ConfigureAwait(false);
                     try { await DownloadToDiskAsync(VersionsBase + path, diskPath, CancellationToken.None).ConfigureAwait(false); }
                     finally { NetworkGate.Release(); }
-                    using var decoded = SKBitmap.Decode(diskPath);
-                    bitmap = decoded is null ? null : TrimToOpaque(decoded);
+                    var bytes = await File.ReadAllBytesAsync(diskPath).ConfigureAwait(false);
+                    bitmap = await DecodeAsync(key, () =>
+                    {
+                        using var decoded = SKBitmap.Decode(bytes);
+                        return decoded is null ? null : TrimToOpaque(decoded);
+                    }).ConfigureAwait(false);
                 }
             }
             catch (HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -290,9 +331,7 @@ public sealed class SpriteService : ISpriteService
                 if (known)
                 {
                     bitmap?.SetImmutable();
-                    _cache[key] = bitmap;
-                    _eviction.Enqueue(key);
-                    TrimCache();
+                    Store(key, bitmap);
                 }
                 else _versionRetryAfter[key] = DateTime.UtcNow.AddMinutes(1);
             }
@@ -306,31 +345,31 @@ public sealed class SpriteService : ISpriteService
         sprite = null;
         if (ShowdownCatalog.FrontPath(look) is not { } path) return true;
         var key = "sdfront-" + path;
+        var priority = CallerPriority;
         lock (_gate)
         {
             if (_cache.TryGetValue(key, out sprite)) return true;
-            if (!Asks(key, onLoaded)) return false;
+            if (!Asks(key, onLoaded, priority)) return false;
         }
 
         Task.Run(async () =>
         {
             SKBitmap? bitmap = null;
-            await DecodeGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                await using var stream = await FileSystem.OpenAppPackageFileAsync(path).ConfigureAwait(false);
-                using var decoded = SKBitmap.Decode(stream);
-                bitmap = decoded is null ? null : TrimToOpaque(decoded);
+                var bytes = await ReadPackageAssetAsync(path).ConfigureAwait(false);
+                bitmap = await DecodeAsync(key, () =>
+                {
+                    using var decoded = SKBitmap.Decode(bytes);
+                    return decoded is null ? null : TrimToOpaque(decoded);
+                }).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or FileNotFoundException) { }
-            finally { DecodeGate.Release(); }
             lock (_gate)
             {
                 _loading.Remove(key);
                 bitmap?.SetImmutable();
-                _cache[key] = bitmap; // a missing file caches null: PKHeX's art from then on
-                _eviction.Enqueue(key);
-                TrimCache();
+                Store(key, bitmap); // a missing file caches null: PKHeX's art from then on
             }
             Tell(key);
         });
@@ -355,16 +394,16 @@ public sealed class SpriteService : ISpriteService
         sprite = null;
         if (!look.Shiny) return true;
         var key = "shiny-" + look.CacheKey;
+        var priority = CallerPriority;
         lock (_gate)
         {
             if (_cache.TryGetValue(key, out sprite)) return true;
-            if (!Asks(key, onLoaded)) return false;
+            if (!Asks(key, onLoaded, priority)) return false;
         }
 
         Task.Run(async () =>
         {
             SKBitmap? bitmap = null;
-            await DecodeGate.WaitAsync().ConfigureAwait(false);
             try
             {
                 // Only candidates that keep the shiny colours; the first bundled one wins.
@@ -374,26 +413,28 @@ public sealed class SpriteService : ISpriteService
                 if (ShowdownCatalog.FrontPath(look) is { } front) paths = paths.Append(front);
                 foreach (var path in paths)
                 {
+                    byte[] bytes;
                     try
                     {
-                        await using var stream = await FileSystem.OpenAppPackageFileAsync(path).ConfigureAwait(false);
-                        using var decoded = SKBitmap.Decode(stream);
-                        // Faint edge pixels (alpha 16 and under) would skew the fit to the icon.
-                        if (decoded is not null) bitmap = TrimToOpaque(decoded, 16);
-                        break;
+                        bytes = await ReadPackageAssetAsync(path).ConfigureAwait(false);
                     }
-                    catch (FileNotFoundException) { }
+                    catch (FileNotFoundException) { continue; }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { break; }
+                    bitmap = await DecodeAsync(key, () =>
+                    {
+                        using var decoded = SKBitmap.Decode(bytes);
+                        // Faint edge pixels (alpha 16 and under) would skew the fit to the icon.
+                        return decoded is null ? null : TrimToOpaque(decoded, 16);
+                    }).ConfigureAwait(false);
+                    break;
                 }
             }
             catch (IOException) { }
-            finally { DecodeGate.Release(); }
             lock (_gate)
             {
                 _loading.Remove(key);
                 bitmap?.SetImmutable();
-                _cache[key] = bitmap;
-                _eviction.Enqueue(key);
-                TrimCache();
+                Store(key, bitmap);
             }
             Tell(key);
         });
@@ -403,6 +444,7 @@ public sealed class SpriteService : ISpriteService
     // The icon sheet is shared by every box icon, so it is loaded once and never evicted.
     private SKBitmap? _iconSheet;
     private bool _iconSheetLoading, _iconSheetMissing;
+    private AssetDecodePriority _iconSheetPriority = AssetDecodePriority.Interactive;
     private readonly List<Action> _iconSheetWaiters = [];
 
     public bool TryGetShowdownIcon(SpriteLook look, Action onLoaded, out SKBitmap? sheet, out SKRectI cell)
@@ -411,11 +453,13 @@ public sealed class SpriteService : ISpriteService
         cell = default;
         if (ShowdownCatalog.IconCell(look) is not { } found) return true;
         cell = new SKRectI(found.X, found.Y, found.X + found.Width, found.Y + found.Height);
+        var priority = CallerPriority;
         lock (_gate)
         {
             if (_iconSheet is not null) { sheet = _iconSheet; return true; }
             if (_iconSheetMissing) return true;
             if (_iconSheetWaiters.Count < 512) _iconSheetWaiters.Add(onLoaded);
+            if ((int)priority < (int)_iconSheetPriority) _iconSheetPriority = priority;
             if (_iconSheetLoading) return false;
             _iconSheetLoading = true;
         }
@@ -425,8 +469,11 @@ public sealed class SpriteService : ISpriteService
             SKBitmap? bitmap = null;
             try
             {
-                await using var stream = await FileSystem.OpenAppPackageFileAsync(ShowdownCatalog.IconSheetPath).ConfigureAwait(false);
-                bitmap = SKBitmap.Decode(stream);
+                var bytes = await ReadPackageAssetAsync(ShowdownCatalog.IconSheetPath).ConfigureAwait(false);
+                bitmap = await AssetDecodeGate.RunWithPriorityAsync(() => SKBitmap.Decode(bytes), () =>
+                {
+                    lock (_gate) return _iconSheetPriority;
+                }).ConfigureAwait(false);
                 // Read-only from here on: whatever draws from the sheet shares its pixels
                 // instead of copying all eight megabytes of it.
                 bitmap?.SetImmutable();
@@ -437,6 +484,7 @@ public sealed class SpriteService : ISpriteService
             {
                 _iconSheet = bitmap;
                 _iconSheetMissing = bitmap is null; // unreadable: PKHeX's icons from then on
+                _iconSheetLoading = false;
                 waiting = [.. _iconSheetWaiters.Distinct()];
                 _iconSheetWaiters.Clear();
             }
@@ -448,6 +496,7 @@ public sealed class SpriteService : ISpriteService
     public bool TryGetBdspIcon(SpriteLook look, Action onLoaded, out SKBitmap? icon)
     {
         icon = null;
+        var priority = CallerPriority;
         string? path;
         lock (_gate)
         {
@@ -466,24 +515,24 @@ public sealed class SpriteService : ISpriteService
             }
             var key = "bdsp-" + path;
             if (_cache.TryGetValue(key, out icon)) return true;
-            if (!Asks(key, onLoaded)) return false;
+            if (!Asks(key, onLoaded, priority)) return false;
         }
 
         var file = path;
         Task.Run(async () =>
         {
             SKBitmap? bitmap = null;
-            await DecodeGate.WaitAsync().ConfigureAwait(false);
-            try { bitmap = SKBitmap.Decode(file); }
+            try
+            {
+                var bytes = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
+                bitmap = await DecodeAsync("bdsp-" + file, () => SKBitmap.Decode(bytes)).ConfigureAwait(false);
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-            finally { DecodeGate.Release(); }
             lock (_gate)
             {
                 _loading.Remove("bdsp-" + file);
                 bitmap?.SetImmutable();
-                _cache["bdsp-" + file] = bitmap; // an unreadable file caches null: pixel sprite from then on
-                _eviction.Enqueue("bdsp-" + file);
-                TrimCache();
+                Store("bdsp-" + file, bitmap); // an unreadable file caches null: pixel sprite from then on
             }
             Tell("bdsp-" + file);
         });
@@ -517,7 +566,7 @@ public sealed class SpriteService : ISpriteService
         }
     }
 
-    private static async Task<SKBitmap?> LoadWithFallbackAsync(SpriteLook look)
+    private async Task<SKBitmap?> LoadWithFallbackAsync(SpriteLook look, string key)
     {
         // SpriteCatalog owns the naming and the fidelity order (exact form shiny → exact
         // form → PKHeX artwork → base form → "?"); the first bundled asset that exists wins.
@@ -525,8 +574,8 @@ public sealed class SpriteService : ISpriteService
         {
             try
             {
-                await using var stream = await FileSystem.OpenAppPackageFileAsync(candidate.Path).ConfigureAwait(false);
-                return TrimTransparentMargins(SKBitmap.Decode(stream));
+                var bytes = await ReadPackageAssetAsync(candidate.Path).ConfigureAwait(false);
+                return await DecodeAsync(key, () => TrimTransparentMargins(AssetDecodeGate.DecodeScaled(bytes, MaxSpriteSide))).ConfigureAwait(false);
             }
             catch (FileNotFoundException)
             {
@@ -538,6 +587,14 @@ public sealed class SpriteService : ISpriteService
             }
         }
         return null;
+    }
+
+    private static async Task<byte[]> ReadPackageAssetAsync(string path)
+    {
+        await using var stream = await FileSystem.OpenAppPackageFileAsync(path).ConfigureAwait(false);
+        using var copy = new MemoryStream();
+        await stream.CopyToAsync(copy).ConfigureAwait(false);
+        return copy.ToArray();
     }
 
     /// <summary>

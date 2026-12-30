@@ -46,10 +46,13 @@ internal static class GiftArt
     {
         try
         {
-            await using var stream = await FileSystem.OpenAppPackageFileAsync(path);
-            return SKBitmap.Decode(stream);
+            await using var stream = await FileSystem.OpenAppPackageFileAsync(path).ConfigureAwait(false);
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy).ConfigureAwait(false);
+            var bytes = copy.ToArray();
+            return await AssetDecodeGate.RunAsync<SKBitmap?>(() => SKBitmap.Decode(bytes)).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { return null; }
+        catch (Exception error) when (error is IOException or FileNotFoundException or ArgumentException) { return null; }
     }
 
     private static SKRect Opaque(SKBitmap bitmap)
@@ -98,14 +101,19 @@ internal static class GiftArt
             var colour = SKColors.Transparent;
             try
             {
-                if (await ItemArt.GetAsync(name) is { } path && File.Exists(path) && SKBitmap.Decode(path) is { } read)
+                if (await ItemArt.GetAsync(name).ConfigureAwait(false) is { } path)
                 {
-                    var bitmap = Small(read);
-                    art = new GiftPicture(ImageOf(bitmap), Opaque(bitmap));
-                    colour = Vivid(bitmap);
+                    var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+                    (art, colour) = await AssetDecodeGate.RunAsync<(GiftPicture? Art, SKColor Colour)>(() =>
+                    {
+                        using var read = SKBitmap.Decode(bytes);
+                        if (read is null) return ((GiftPicture?)null, SKColors.Transparent);
+                        var bitmap = Small(read);
+                        return (new GiftPicture(ImageOf(bitmap), Opaque(bitmap)), Vivid(bitmap));
+                    }).ConfigureAwait(false);
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or TaskCanceledException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or TaskCanceledException or ArgumentException)
             {
                 // Offline, or an item without a picture: the gift icon stands in.
             }
@@ -172,7 +180,8 @@ internal static class GiftArt
             {
                 if (await GameArt.GetIconAsync(game) is { } path)
                 {
-                    using var bitmap = SKBitmap.Decode(path);
+                    var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+                    using var bitmap = await AssetDecodeGate.RunAsync<SKBitmap?>(() => SKBitmap.Decode(bytes)).ConfigureAwait(false);
                     if (bitmap is not null)
                     {
                         // The art's own black rounded border is cut off: the icon sits as a plain square.
@@ -182,7 +191,7 @@ internal static class GiftArt
                     }
                 }
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
             lock (GameIcons)
             {
                 GameIcons[game] = image;

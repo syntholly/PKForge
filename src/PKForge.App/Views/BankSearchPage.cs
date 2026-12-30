@@ -333,7 +333,7 @@ public sealed partial class BankSearchPage : IPadPagingHandler, IPadRightStickHa
         {
             var name = HeldItemSearch.NameOf(_data.ItemNames, id);
             var cached = Path.Combine(directory, ItemArt.Slug(name) + ".png");
-            items.Add(new PickItem(id, name, File.Exists(cached) ? cached : null, $"{count} Pokémon"));
+            items.Add(new PickItem(id, name, cached, $"{count} Pokémon"));
         }
         var current = _filter.HeldItemId ?? (_filter.HoldsItemOnly ? -1 : 0);
         var pick = await PickerMenu.ShowAsync(_host, "Held item", items, current);

@@ -400,7 +400,7 @@ internal sealed partial class DialEditor
     private static void Badge(TouchArt a, RibbonEntry ribbon, float x, float y, float most, int dim)
     {
         var t = DialTone.Current;
-        if (SaveDial.SmallPicture(AwardsEditor.RibbonIconPath(ribbon.Id, ribbon.MaxValue, ribbon.Value)) is not { } art) { a.A.Glyph(DialArt.Star, x - 4, y - 4, dim > 0 ? t.Faint : t.Value); return; }
+        if (SaveDial.SmallPicture(AwardsEditor.RibbonAssetPath(ribbon.Id, ribbon.MaxValue, ribbon.Value)) is not { } art) { a.A.Glyph(DialArt.Star, x - 4, y - 4, dim > 0 ? t.Faint : t.Value); return; }
         using var night = dim > 0 ? new SKPaint { ColorFilter = SKColorFilter.CreateBlendMode(t.Dark.WithAlpha((byte)dim), SKBlendMode.SrcATop) } : null;
         var step = MathF.Max(1, MathF.Floor(most * a.P.Unit / Math.Max(art.Drawn.Width, art.Drawn.Height))) * 3 / a.P.Unit;
         a.A.Picture(art.Image, art.Drawn, x, y, step, standing: false, night);

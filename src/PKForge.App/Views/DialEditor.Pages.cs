@@ -130,20 +130,19 @@ internal sealed partial class DialEditor
     private async Task EditItemAsync()
     {
         var directory = Path.Combine(FileSystem.AppDataDirectory, "items");
-        var placeholder = ItemArt.PlaceholderPath();
+        var placeholder = await Task.Run(ItemArt.PlaceholderPath);
         var names = ItemNames;
         string? Icon(int id)
         {
             if ((uint)id >= (uint)names.Count) return placeholder;
-            var cached = Path.Combine(directory, ItemArt.Slug(names[id]) + ".png");
-            return File.Exists(cached) ? cached : placeholder;
+            return Path.Combine(directory, ItemArt.Slug(names[id]) + ".png");
         }
-        if (await InfoPickers.ShowHeldItemsAsync(_host, "Held item", _data, Session, _detail.HeldItem, Icon) is { } pick && pick.Id != _detail.HeldItem) Apply(new EntityEdit(HeldItem: pick.Id));
+        if (await InfoPickers.ShowHeldItemsAsync(_host, "Held item", _data, Session, _detail.HeldItem, Icon, placeholder) is { } pick && pick.Id != _detail.HeldItem) Apply(new EntityEdit(HeldItem: pick.Id));
     }
 
     private async Task EditBallAsync()
     {
-        if (await PickerMenu.ShowAsync(_host, "Ball", BankEntryEditor.BallIcons(_data.BallNames), _detail.Ball) is { } pick && pick.Id != _detail.Ball) Apply(new EntityEdit(Ball: pick.Id));
+        if (await PickerMenu.ShowAsync(_host, "Ball", await BankEntryEditor.BallIconsAsync(_data.BallNames), _detail.Ball) is { } pick && pick.Id != _detail.Ball) Apply(new EntityEdit(Ball: pick.Id));
     }
 
     private async Task EditLanguageAsync(MetInfo met)
@@ -546,7 +545,7 @@ internal sealed partial class DialEditor
             var (r, c) = (i / across - _row, i % across);
             Add(new($"rib{i}", EditKind.Ribbon, Left + c * wide, Left + (c + 1) * wide - 3, 43 + r * 43.6f, 43 + r * 43.6f + 41)
             {
-                Picture = AwardsEditor.RibbonIconPath(ribbon.Id, ribbon.MaxValue, ribbon.Value), On = ribbon.Value != 0, Value = ribbon.MaxValue > 1 && ribbon.Value > 0 ? $"{ribbon.Value}" : "",
+                Picture = AwardsEditor.RibbonAssetPath(ribbon.Id, ribbon.MaxValue, ribbon.Value), On = ribbon.Value != 0, Value = ribbon.MaxValue > 1 && ribbon.Value > 0 ? $"{ribbon.Value}" : "",
                 Mood = CanGain(ribbon) ? 1 : 0,
             }, new(() => RibbonAsync(ribbon), ribbon.Name, Standing(ribbon) + ".",
                 Verb: ribbon.MaxValue > 1 ? "Type" : ribbon.Value != 0 ? "Take it off" : "Give it",

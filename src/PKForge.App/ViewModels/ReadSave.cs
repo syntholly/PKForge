@@ -25,11 +25,23 @@ public sealed class ReadSave(DetectedSave save, ISaveEngineSession session, IRea
     /// <exception cref="OperationCanceledException">The save was let go meanwhile.</exception>
     public async Task<T> AskAsync<T>(Func<ISaveEngineSession, T> question)
     {
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (_gone) throw new OperationCanceledException();
-            return await Task.Run(() => question(session));
+            return await Task.Run(() => question(session)).ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Asks one asynchronous question while keeping the read-only session exclusive.</summary>
+    public async Task<T> AskAsync<T>(Func<ISaveEngineSession, Task<T>> question)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_gone) throw new OperationCanceledException();
+            return await Task.Run(() => question(session)).ConfigureAwait(false);
         }
         finally { _gate.Release(); }
     }

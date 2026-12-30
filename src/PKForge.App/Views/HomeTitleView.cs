@@ -20,7 +20,10 @@ public sealed class HomeTitleView : SKCanvasView
     internal const int FilePixel = 4;
     private const float SlideMs = 160, SlidePixels = 14;
 
-    private static readonly Dictionary<string, (SKImage Image, SKRectI Ink)?> Pictures = [];
+    private sealed record TitlePicture(SKImage Image, SKRectI Ink) : IAssetMemoryFootprint
+    {
+        public long EstimatedMemoryBytes => (long)Image.Width * Image.Height * 4;
+    }
     private readonly FrameInvalidator _frame;
     private readonly Stopwatch _slide = new();
     private SKPoint _from;
@@ -64,17 +67,15 @@ public sealed class HomeTitleView : SKCanvasView
 
     internal static (SKImage, SKRectI)? Picture(string name)
     {
-        if (Pictures.TryGetValue(name, out var known)) return known;
-        (SKImage, SKRectI)? picture = null;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/design/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            if (bitmap is not null) picture = (SKImage.FromBitmap(bitmap), InkOf(bitmap));
-        }
-        catch (Exception error) when (error is IOException) { AppLog.Warn("home", $"{name}: {error.Message}"); }
-        Pictures[name] = picture;
-        return picture;
+        var picture = PackageAssetCache.Get(
+            "home-title:" + name,
+            $"ui/design/{name}.png",
+            static bytes =>
+            {
+                using var bitmap = SKBitmap.Decode(bytes);
+                return bitmap is null ? null : new TitlePicture(SKImage.FromBitmap(bitmap), InkOf(bitmap));
+            });
+        return picture is null ? null : (picture.Image, picture.Ink);
     }
 
     private static SKRectI InkOf(SKBitmap bitmap)

@@ -1,5 +1,6 @@
 using PKForge.App.Services;
 using SkiaSharp.Views.Maui;
+using SkiaSharp.Views.Maui.Controls;
 
 namespace PKForge.App.Views;
 
@@ -15,14 +16,32 @@ public static class PaintGuard
         WrapWhole(area, (sender, args) => ScreenEdge.Paint(sender, args, paint));
 
     /// <summary>For a page that paints beside the camera itself (the park).</summary>
-    public static EventHandler<SKPaintSurfaceEventArgs> WrapWhole(string area, EventHandler<SKPaintSurfaceEventArgs> paint) =>
-        (sender, args) =>
+    public static EventHandler<SKPaintSurfaceEventArgs> WrapWhole(string area, EventHandler<SKPaintSurfaceEventArgs> paint)
+    {
+        SKCanvasView? watchedCanvas = null;
+        FrameInvalidator? watchedFrame = null;
+        return (sender, args) =>
         {
+            var frame = default(FrameInvalidator.PaintScope);
+            if (sender is SKCanvasView canvas)
+            {
+                if (!ReferenceEquals(canvas, watchedCanvas))
+                {
+                    watchedCanvas = canvas;
+                    watchedFrame = FrameInvalidator.Watch(canvas);
+                }
+                frame = FrameInvalidator.EnterPaint(watchedFrame!);
+            }
             var probe = PaintClock.Start();
             try { paint(sender, args); }
             catch (Exception error) { Failed(area, args.Surface, error); }
-            PaintClock.Stop(area, probe);
+            finally
+            {
+                frame.Dispose();
+                PaintClock.Stop(area, probe);
+            }
         };
+    }
 
     /// <summary>The same guard for a GPU-backed view (the park).</summary>
     public static EventHandler<SKPaintGLSurfaceEventArgs> WrapGl(string area, EventHandler<SKPaintGLSurfaceEventArgs> paint) =>

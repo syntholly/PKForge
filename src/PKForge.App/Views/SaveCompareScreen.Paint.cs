@@ -321,7 +321,7 @@ internal sealed partial class SaveCompareScreen
 
         if (MinutesOf(mine) is { } minutes)
         {
-            var ahead = MinutesOf(theirs) is not { } other || minutes >= other;
+            var ahead = !_pair.SameTitle || MinutesOf(theirs) is not { } other || minutes >= other;
             Plate(35, 65, ahead);
             a.Say($"{minutes / 60}:{minutes % 60:00}", edge, 50.5f, ahead ? t.Ink : Dim, align, 24);
         }
@@ -329,7 +329,7 @@ internal sealed partial class SaveCompareScreen
         var y = 76f;
         foreach (var note in Notes(wheel, (at, far) => MathF.Abs(End(at + far) - edge) + 3)) { a.Say(note, edge, y, Soft, align); y += 15; }
 
-        var facts = Facts(mine, theirs);
+        var facts = Facts(mine, theirs, _pair.SameTitle);
         for (var i = 0; i < facts.Count; i++)
         {
             var top = 307 - 22.5f * (facts.Count - 1 - i);
@@ -400,15 +400,20 @@ internal sealed partial class SaveCompareScreen
     }
 
     /// <summary>What a file has, each with whether the other has no more. What a game doesn't tell is left out.</summary>
-    private static List<(string Label, string Value, bool Ahead)> Facts(Rider mine, Rider theirs)
+    private static List<(string Label, string Value, bool Ahead)> Facts(Rider mine, Rider theirs, bool sameTitle)
     {
         var facts = new List<(string, string, bool)>(3);
         if (mine.Read?.Facts.Insight is not { } own) return facts;
         var other = theirs.Read?.Facts.Insight;
-        if (own.Badges is { Total: > 0 } badges) facts.Add(("Badges", badges.Earned.ToString(CultureInfo.InvariantCulture), badges.Earned >= (other?.Badges?.Earned ?? 0)));
+        if (own.Badges is { Total: > 0 } badges)
+            facts.Add(("Badges", sameTitle ? badges.Earned.ToString(CultureInfo.InvariantCulture) : $"{badges.Earned}/{badges.Total}",
+                !sameTitle || badges.Earned >= (other?.Badges?.Earned ?? 0)));
         // Some games' Pokédex can't be read: none caught beside a Pokémon in hand says so.
-        if (own.DexTotal > 0 && (own.DexCaught > 0 || mine.Read!.Mons.Count == 0)) facts.Add(("Caught", own.DexCaught.ToString(CultureInfo.InvariantCulture), own.DexCaught >= (other?.DexCaught ?? 0)));
-        if (own.Money > 0 || other is { Money: > 0 }) facts.Add(("Money", own.Money.ToString("N0", CultureInfo.InvariantCulture), own.Money >= (other?.Money ?? 0)));
+        if (own.DexTotal > 0 && (own.DexCaught > 0 || mine.Read!.Mons.Count == 0))
+            facts.Add(("Caught", sameTitle ? own.DexCaught.ToString(CultureInfo.InvariantCulture) : $"{own.DexCaught}/{own.DexTotal}",
+                !sameTitle || own.DexCaught >= (other?.DexCaught ?? 0)));
+        if (own.Money > 0 || other is { Money: > 0 })
+            facts.Add(("Money", own.Money.ToString("N0", CultureInfo.InvariantCulture), !sameTitle || own.Money >= (other?.Money ?? 0)));
         return facts;
     }
 }

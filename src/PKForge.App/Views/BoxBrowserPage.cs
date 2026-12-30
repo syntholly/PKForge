@@ -302,7 +302,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
     }
 
     /// <summary>The NDS12 face (the chrome's PixelUI voice) for Skia text.</summary>
-    internal static SKTypeface PixelTypeface() => PixelFont.Read();
+    internal static SKTypeface PixelTypeface() => PixelFont.Face;
 
 
     /// <summary>The tools' face; returns the face the player turned to, 0 for the boxes.</summary>
@@ -1208,14 +1208,18 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             if (services?.GetService<IBackupService>() is { } backups && services.GetService<ISaveSessionService>()?.Current is { } open)
                 points = (await backups.ListAsync()).Count(info => info.BelongsTo(open.Document.DocumentId, open.Snapshot));
 
-            SKImage? Load(string? path)
+            async Task<SKImage?> LoadAsync(string? path)
             {
-                if (path is null || !File.Exists(path)) return null;
-                try { return SKImage.FromEncodedData(path); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+                if (path is null) return null;
+                try
+                {
+                    var bytes = await File.ReadAllBytesAsync(path);
+                    return await AssetDecodeGate.RunAsync<SKImage?>(() => SKImage.FromEncodedData(bytes));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
             }
-            var hero = game is null ? null : Load(GameArt.GetHero(game) ?? (game.ArtLabel is { } art ? await GameArt.GetHeroAsync(art) : null));
-            var logo = game is null ? null : Load(await GameArt.GetLogoAsync(game));
+            var hero = game is null ? null : await LoadAsync(GameArt.GetHero(game) ?? (game.ArtLabel is { } art ? await GameArt.GetHeroAsync(art) : null));
+            var logo = game is null ? null : await LoadAsync(await GameArt.GetLogoAsync(game));
 
             var story = new SaveStory(hero, logo, game?.GameLabel ?? _viewModel.ConnectedName,
                 badges.Count(b => b.Obtained), badges.Count,

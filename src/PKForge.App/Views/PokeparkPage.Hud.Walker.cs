@@ -57,7 +57,7 @@ public sealed partial class PokeparkPage
             Look(505, 868, 4);
             Run(async () =>
             {
-                var device = await Task.Run(LoadDevice);
+                var device = await Task.Run<WalkerDeviceArt?>(LoadDeviceAsync);
                 var state = await Task.Run(_strolls.Load);
                 var background = await Task.Run(() => WalkerClosedCounting.Settings);
                 Set(() => (_device, _state, _background, _ready) = (device, state, background, true));
@@ -645,21 +645,30 @@ public sealed partial class PokeparkPage
         }
 
         /// <summary>The device's pictures; null when any is missing or has another size: the LCD then shows alone.</summary>
-        private static WalkerDeviceArt? LoadDevice()
+        private static async Task<WalkerDeviceArt?> LoadDeviceAsync()
         {
             var loaded = new List<SKImage>();
             try
             {
-                SKImage Load(string name)
+                async Task<SKImage> Load(string name)
                 {
-                    using var stream = FileSystem.OpenAppPackageFileAsync($"{WalkerDevice.Folder}/{name}").GetAwaiter().GetResult();
-                    using var bitmap = SKBitmap.Decode(stream) ?? throw new InvalidDataException(name);
-                    loaded.Add(SKImage.FromBitmap(bitmap));
-                    return loaded[^1];
+                    await using var stream = await FileSystem.OpenAppPackageFileAsync($"{WalkerDevice.Folder}/{name}").ConfigureAwait(false);
+                    using var bytes = new MemoryStream();
+                    await stream.CopyToAsync(bytes).ConfigureAwait(false);
+                    var png = bytes.ToArray();
+                    var image = await AssetDecodeGate.RunAsync(() =>
+                    {
+                        using var bitmap = SKBitmap.Decode(png) ?? throw new InvalidDataException(name);
+                        return SKImage.FromBitmap(bitmap);
+                    }).ConfigureAwait(false);
+                    loaded.Add(image);
+                    return image;
                 }
-                var shell = Load(WalkerDevice.ShellFile);
-                var buttons = WalkerDevice.ButtonFiles.Select(Load).ToArray();
-                var pressed = WalkerDevice.PressedFiles.Select(Load).ToArray();
+                var shell = await Load(WalkerDevice.ShellFile).ConfigureAwait(false);
+                var buttons = new SKImage[WalkerDevice.ButtonFiles.Length];
+                for (var i = 0; i < buttons.Length; i++) buttons[i] = await Load(WalkerDevice.ButtonFiles[i]).ConfigureAwait(false);
+                var pressed = new SKImage[WalkerDevice.PressedFiles.Length];
+                for (var i = 0; i < pressed.Length; i++) pressed[i] = await Load(WalkerDevice.PressedFiles[i]).ConfigureAwait(false);
                 if (WalkerDevice.Fits(shell, buttons, pressed)) return new WalkerDeviceArt(shell, buttons, pressed);
                 AppLog.Warn("walker", "The Pokéwalker PNGs do not match the sizes in WalkerDevice; showing the LCD alone.");
             }

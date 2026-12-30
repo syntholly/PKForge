@@ -1046,24 +1046,10 @@ public sealed class LowerMonView : ContentView
         c.DrawPathPx(shape, paint);
     }
 
-    private static readonly Dictionary<string, SKImage?> Images = new(StringComparer.Ordinal);
-
     private static SKImage? TabImage(string name) => Asset($"ui/design/{name}.png");
     private static SKImage? RibbonImage(string name) => Asset($"ribbons/{name}.png");
 
-    private static SKImage? Asset(string path)
-    {
-        if (Images.TryGetValue(path, out var known)) return known;
-        SKImage? image = null;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync(path).GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or Java.IO.IOException) { }
-        return Images[path] = image;
-    }
+    private static SKImage? Asset(string path) => PackageAssetCache.Image(path);
 
     // ── Touch: a tap opens, a drag scrolls, a sideways swipe turns the page ─
 

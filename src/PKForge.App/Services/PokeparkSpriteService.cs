@@ -28,7 +28,17 @@ public sealed class PokeparkSpriteService
     private readonly Dictionary<string, DateTime> _retryAfter = new();
     private readonly Dictionary<string, SKBitmap?> _portraits = new();
     private readonly HashSet<string> _portraitLoads = new();
+    private readonly Dictionary<string, AssetDecodePriority> _decodePriorities = new(StringComparer.Ordinal);
     private readonly ParkRetry _retry = new();
+
+    private static AssetDecodePriority CallerPriority => FrameInvalidator.Painting is null
+        ? AssetDecodePriority.Interactive
+        : AssetDecodePriority.Visible;
+
+    private AssetDecodePriority PriorityOf(string id)
+    {
+        lock (_gate) return _decodePriorities.GetValueOrDefault(id, AssetDecodePriority.Interactive);
+    }
 
     // Two sheets load at once, and the runtime can crash when two threads open the same library for the first
     // time together: the first one here opens the XML library, the other waits for it.
@@ -67,6 +77,7 @@ public sealed class PokeparkSpriteService
     public ParkSpriteFrame? GetFrame(int species, int form, bool shiny, ParkPose pose, int direction, long elapsedMs)
     {
         var key = Key(species, form, shiny);
+        var priority = CallerPriority;
         Animation? animation = null;
         var name = "";
         lock (_gate)
@@ -76,7 +87,7 @@ public sealed class PokeparkSpriteService
             foreach (var candidate in ParkPoses.Animations(pose))
             {
                 if (!sheet.Definitions.ContainsKey(candidate)) continue;
-                if (Pose(sheet, candidate).Animation is not { } loaded) continue; // loading, missing or broken: try the next one
+                if (Pose(sheet, candidate, priority).Animation is not { } loaded) continue; // loading, missing or broken: try the next one
                 animation = loaded; name = candidate;
                 break;
             }
@@ -105,6 +116,7 @@ public sealed class PokeparkSpriteService
     public ParkSpriteClip? GetClip(int species, int form, bool shiny, ParkPose pose, int direction)
     {
         var key = Key(species, form, shiny);
+        var priority = CallerPriority;
         Animation? animation = null;
         var pending = false;
         lock (_gate)
@@ -114,7 +126,7 @@ public sealed class PokeparkSpriteService
             foreach (var candidate in ParkPoses.Animations(pose))
             {
                 if (!sheet.Definitions.ContainsKey(candidate)) continue;
-                (var known, animation) = Pose(sheet, candidate);
+                (var known, animation) = Pose(sheet, candidate, priority);
                 if (animation is not null) break;
                 if (!known) pending = true;
             }
@@ -135,14 +147,18 @@ public sealed class PokeparkSpriteService
 
     /// <summary>A loaded animation, or the start of its load; null once known when there is none, or when the network
     /// failed it, which is asked again later. Inside the gate.</summary>
-    private (bool Known, Animation? Animation) Pose(Sheet sheet, string name)
+    private (bool Known, Animation? Animation) Pose(Sheet sheet, string name, AssetDecodePriority priority)
     {
         var known = sheet.Animations.TryGetValue(name, out var loaded);
-        if (loaded is null && !sheet.Loading.Contains(name) && (!known || _retry.Due(PoseId(sheet, name), DateTime.UtcNow)))
+        var id = PoseId(sheet, name);
+        if (loaded is null && !sheet.Loading.Contains(name) && (!known || _retry.Due(id, DateTime.UtcNow)))
         {
+            _decodePriorities[id] = priority;
             sheet.Loading.Add(name);
-            _ = Task.Run(() => LoadAnimationAsync(sheet, name));
+            _ = Task.Run(() => LoadAnimationAsync(sheet, name, id));
         }
+        else if (sheet.Loading.Contains(name) && (int)priority < (int)_decodePriorities.GetValueOrDefault(id, AssetDecodePriority.Interactive))
+            _decodePriorities[id] = priority;
         return (known, loaded);
     }
 
@@ -175,31 +191,35 @@ public sealed class PokeparkSpriteService
     /// </summary>
     public SKBitmap? GetPortrait(int species, int form, bool shiny, string emotion = "Normal")
     {
+        var priority = CallerPriority;
         lock (_gate)
         {
             if (shiny && ParkSprites.PortraitKey(species, form, shiny: true) is { } shinyKey)
             {
                 // Its Normal portrait tells whether it was drawn at all: the other emotions are asked for only then.
-                var (known, normal) = Portrait(shinyKey, "Normal");
+                var (known, normal) = Portrait(shinyKey, "Normal", priority);
                 if (!known) return null; // never the wrong colours first
-                if (normal is not null) return (emotion == "Normal" ? null : Portrait(shinyKey, emotion).Portrait) ?? normal;
+                if (normal is not null) return (emotion == "Normal" ? null : Portrait(shinyKey, emotion, priority).Portrait) ?? normal;
             }
             if (ParkSprites.PortraitKey(species, form, shiny: false) is not { } key) return null;
-            return (emotion == "Normal" ? null : Portrait(key, emotion).Portrait) ?? Portrait(key, "Normal").Portrait;
+            return (emotion == "Normal" ? null : Portrait(key, emotion, priority).Portrait) ?? Portrait(key, "Normal", priority).Portrait;
         }
     }
 
     /// <summary>A loaded portrait, or the start of its load; null once known when there is none, or when the network
     /// failed it, which is asked again later. Inside the gate.</summary>
-    private (bool Known, SKBitmap? Portrait) Portrait(string key, string emotion)
+    private (bool Known, SKBitmap? Portrait) Portrait(string key, string emotion, AssetDecodePriority priority)
     {
         var id = key + "/" + emotion;
         var known = _portraits.TryGetValue(id, out var portrait);
         if (portrait is null && !_portraitLoads.Contains(id) && (!known || _retry.Due(id, DateTime.UtcNow)))
         {
+            _decodePriorities[id] = priority;
             _portraitLoads.Add(id);
             _ = Task.Run(() => LoadPortraitAsync(key, emotion, id));
         }
+        else if (_portraitLoads.Contains(id) && (int)priority < (int)_decodePriorities.GetValueOrDefault(id, AssetDecodePriority.Interactive))
+            _decodePriorities[id] = priority;
         return (known, portrait);
     }
 
@@ -208,15 +228,19 @@ public sealed class PokeparkSpriteService
     {
         var key = Key(species, form, shiny);
         if (key is null) return;
+        var priority = CallerPriority;
         lock (_gate)
         {
             if (_sheets.ContainsKey(key) || _retryAfter.TryGetValue(key, out var after) && after > DateTime.UtcNow) return;
             if (_pending.TryGetValue(key, out var listeners))
             {
                 if (listeners.Count < 16 && !listeners.Contains(onLoaded)) listeners.Add(onLoaded);
+                if ((int)priority < (int)_decodePriorities.GetValueOrDefault(key, AssetDecodePriority.Interactive))
+                    _decodePriorities[key] = priority;
                 return;
             }
             if (_pending.Count >= Capacity) return;
+            _decodePriorities[key] = priority;
             _pending[key] = [onLoaded];
         }
         // Painters ask too: not even the opening of the files is done on their thread.
@@ -260,10 +284,10 @@ public sealed class PokeparkSpriteService
             var credits = await ReadAsync("sprite/" + key, directory, "credits.txt", 256 * 1024).ConfigureAwait(false);
             var shadowSize = Math.Clamp((int?)document.Root?.Element("ShadowSize") ?? 1, 0, 2);
             sheet = new Sheet(key, directory, definitions, Encoding.UTF8.GetString(credits), shadowSize);
-            var walk = await DecodeAnimationAsync(sheet, "Walk").ConfigureAwait(false);
+            var walk = await DecodeAnimationAsync(sheet, "Walk", () => PriorityOf(key)).ConfigureAwait(false);
             if (walk is null) { sheet = null; return; }
             Animation? idle = null;
-            try { idle = await DecodeAnimationAsync(sheet, "Idle").ConfigureAwait(false); }
+            try { idle = await DecodeAnimationAsync(sheet, "Idle", () => PriorityOf(key)).ConfigureAwait(false); }
             catch (Exception ex) when (IsDownloadFailure(ex)) { idleFailed = !IsMissing(ex); }
             sheet.Animations["Walk"] = walk;
             sheet.Animations["Idle"] = idle;
@@ -292,18 +316,19 @@ public sealed class PokeparkSpriteService
                 while (_sheets.Count > Capacity) _sheets.Remove(_sheets.MinBy(s => s.Value.Used).Key);
                 listeners = _pending[key];
                 _pending.Remove(key);
+                _decodePriorities.Remove(key);
             }
             foreach (var listener in listeners)
                 try { listener(); } catch (Exception) { /* A closed view must not crash a background load. */ }
         }
     }
 
-    private async Task LoadAnimationAsync(Sheet sheet, string name)
+    private async Task LoadAnimationAsync(Sheet sheet, string name, string priorityKey)
     {
         Animation? animation = null;
         var failed = false;
         await _network.WaitAsync().ConfigureAwait(false);
-        try { animation = await DecodeAnimationAsync(sheet, name).ConfigureAwait(false); }
+        try { animation = await DecodeAnimationAsync(sheet, name, () => PriorityOf(priorityKey)).ConfigureAwait(false); }
         catch (Exception ex) when (IsDownloadFailure(ex)) { failed = !IsMissing(ex); }
         finally
         {
@@ -313,6 +338,7 @@ public sealed class PokeparkSpriteService
                 // A missing animation stays null: poses use their next choice from now on.
                 sheet.Animations[name] = animation;
                 sheet.Loading.Remove(name);
+                _decodePriorities.Remove(priorityKey);
                 Settle(PoseId(sheet, name), failed);
             }
         }
@@ -325,7 +351,7 @@ public sealed class PokeparkSpriteService
         else _retry.Settled(id);
     }
 
-    private static async Task<Animation?> DecodeAnimationAsync(Sheet sheet, string requested)
+    private static async Task<Animation?> DecodeAnimationAsync(Sheet sheet, string requested, Func<AssetDecodePriority> priority)
     {
         if (!sheet.Definitions.TryGetValue(requested, out var anim)) return null;
         var name = (string?)anim.Element("Name");
@@ -335,12 +361,18 @@ public sealed class PokeparkSpriteService
         var durations = anim.Element("Durations")?.Elements("Duration").Select(d => Math.Clamp((int)d, 1, 600) * 1000 / 60).ToArray() ?? [];
         if (width is < 1 or > 512 || height is < 1 or > 512 || durations.Length is < 1 or > 64) return null;
         var png = await ReadAsync("sprite/" + sheet.Key, sheet.Directory, name + "-Anim.png", 4 * 1024 * 1024).ConfigureAwait(false);
-        using var data = SKData.CreateCopy(png);
-        using var codec = SKCodec.Create(data);
-        if (codec is null || codec.Info.Width != width * durations.Length ||
-            (codec.Info.Height != height && codec.Info.Height != height * 8) ||
-            (long)codec.Info.Width * codec.Info.Height > 1_048_576) return null;
-        var bitmap = SKBitmap.Decode(png);
+        SKBitmap? bitmap;
+        await AssetDecodeGate.WaitAsync(priority).ConfigureAwait(false);
+        try
+        {
+            using var data = SKData.CreateCopy(png);
+            using var codec = SKCodec.Create(data);
+            if (codec is null || codec.Info.Width != width * durations.Length ||
+                (codec.Info.Height != height && codec.Info.Height != height * 8) ||
+                (long)codec.Info.Width * codec.Info.Height > 1_048_576) return null;
+            bitmap = SKBitmap.Decode(png);
+        }
+        finally { AssetDecodeGate.Release(); }
         if (bitmap is null) return null;
         var rows = bitmap.Height / height;
         var feet = new SKPoint[rows * durations.Length];
@@ -349,23 +381,31 @@ public sealed class PokeparkSpriteService
         {
             // PMD draws the shadow under the feet: its middle is where the Pokémon stands.
             var shadowPng = await ReadAsync("sprite/" + sheet.Key, sheet.Directory, name + "-Shadow.png", 1024 * 1024).ConfigureAwait(false);
-            using var shadow = SKBitmap.Decode(shadowPng);
-            if (shadow is not null && shadow.Width == bitmap.Width && shadow.Height == bitmap.Height)
+            await AssetDecodeGate.WaitAsync(priority).ConfigureAwait(false);
+            try
             {
-                var pixels = shadow.Pixels;
-                for (var row = 0; row < rows; row++)
-                for (var frame = 0; frame < durations.Length; frame++)
+                using var shadow = SKBitmap.Decode(shadowPng);
+                if (shadow is not null && shadow.Width == bitmap.Width && shadow.Height == bitmap.Height)
                 {
-                    float sx = 0, sy = 0; var count = 0;
-                    for (var y = 0; y < height; y++)
-                    for (var x = 0; x < width; x++)
-                        if (pixels[(row * height + y) * shadow.Width + frame * width + x].Alpha > 0) { sx += x; sy += y; count++; }
-                    if (count > 0) feet[row * durations.Length + frame] = new(sx / count + .5f - width / 2f, sy / count + .5f - height / 2f);
+                    var pixels = shadow.Pixels;
+                    for (var row = 0; row < rows; row++)
+                    for (var frame = 0; frame < durations.Length; frame++)
+                    {
+                        float sx = 0, sy = 0; var count = 0;
+                        for (var y = 0; y < height; y++)
+                        for (var x = 0; x < width; x++)
+                            if (pixels[(row * height + y) * shadow.Width + frame * width + x].Alpha > 0) { sx += x; sy += y; count++; }
+                        if (count > 0) feet[row * durations.Length + frame] = new(sx / count + .5f - width / 2f, sy / count + .5f - height / 2f);
+                    }
                 }
             }
+            finally { AssetDecodeGate.Release(); }
         }
         catch (Exception ex) when (IsDownloadFailure(ex)) { }
-        var bounds = VisualBounds(bitmap, width, height);
+        SKRect bounds;
+        await AssetDecodeGate.WaitAsync(priority).ConfigureAwait(false);
+        try { bounds = VisualBounds(bitmap, width, height); }
+        finally { AssetDecodeGate.Release(); }
         // Read-only from here on: drawing one frame shares the sheet's pixels instead of copying all of them.
         bitmap.SetImmutable();
         return new(bitmap, width, height, durations, durations.Sum(), feet, bounds);
@@ -382,7 +422,9 @@ public sealed class PokeparkSpriteService
             Directory.CreateDirectory(directory);
             Touch(CacheFolder(key));
             var png = await ReadAsync("portrait/" + key, directory, emotion + ".png", 64 * 1024).ConfigureAwait(false);
-            portrait = SKBitmap.Decode(png);
+            await AssetDecodeGate.WaitAsync(() => PriorityOf(id)).ConfigureAwait(false);
+            try { portrait = SKBitmap.Decode(png); }
+            finally { AssetDecodeGate.Release(); }
             if (portrait is { Width: not 40 } or { Height: not 40 }) portrait = null;
             portrait?.SetImmutable();
         }
@@ -394,6 +436,7 @@ public sealed class PokeparkSpriteService
             {
                 _portraits[id] = portrait;
                 _portraitLoads.Remove(id);
+                _decodePriorities.Remove(id);
                 Settle(id, failed);
             }
         }

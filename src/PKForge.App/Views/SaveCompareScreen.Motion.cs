@@ -334,7 +334,8 @@ internal sealed partial class SaveCompareScreen
         if (linked + reading is > 0 and var shows && _icon is not null)
             a.PictureAt(_icon, new(ChipArt.Round(320 + 70 * reading / shows) + middle, 15 - MathF.Round(34 * (1 - MathF.Min(1, shows)))), 0, 24);
         var apart = There(pair => pair is { Shape: Shape.Apart, Met: not null }) * back;
-        if (apart > 0) Tie(a, 390 + middle, 4 - MathF.Round(44 * (1 - apart)), 32 - MathF.Round(44 * (1 - apart)), Tied, 20, "Two adventures", icon: true);
+        if (apart > 0) Tie(a, 390 + middle, 4 - MathF.Round(44 * (1 - apart)), 32 - MathF.Round(44 * (1 - apart)), Tied, 20,
+            _pair.SameTitle ? "Two adventures" : "Different games", icon: true);
         var one = There(pair => pair.Shape == Shape.One);
         if (one <= 0) return;
         var down = MathF.Round(-200 * (1 - one));

@@ -19,6 +19,7 @@ public sealed record PickItem(int Id, string Name, string? IconPath = null, stri
     public string? Tag { get; init; }
     public Color? TagColor { get; init; }
     public bool Muted { get; init; }
+    public string? FallbackIconPath { get; init; }
     /// <summary>Search also matches this text (a move's type, an ability's slot).</summary>
     public string? Keywords { get; init; }
     /// <summary>Stats it raises (▲, red) and lowers (▼, blue), drawn before <see cref="Detail"/> (a nature's).</summary>
@@ -51,15 +52,7 @@ public sealed record PickerPreview(View? Panel, Action<PickItem?> OnHighlight)
 /// </summary>
 public sealed partial class PickerMenu : IPadHandler
 {
-    // Decoded row art by file path, shared by every picker: a list of 2000 items decodes each
-    // sprite once, and only when its row first scrolls into view.
-    private static readonly Dictionary<string, SKImage?> Icons = [];
-
-    // Icons are tinted with the theme's colours: a new colour scheme starts a fresh cache.
-    // The old images are not disposed here: a menu still on screen may be drawing them; once
-    // nothing holds them, their finalizer frees them.
-    static PickerMenu() => ColorTheme.Changed += () => { lock (Icons) Icons.Clear(); };
-
+    private const int MaximumCachedLines = 96;
     private readonly TaskCompletionSource<PickItem?> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly IReadOnlyList<PickItem> _all;
     private readonly string _title;
@@ -72,6 +65,15 @@ public sealed partial class PickerMenu : IPadHandler
     private readonly bool _detailRows;
     private readonly bool _icons;
     private readonly Dictionary<PickItem, PickerLine> _lines = [];
+    private readonly Queue<PickItem> _lineEviction = [];
+    private readonly PickerCardScratch _paintScratch = new();
+    private readonly Func<int, PickerLine> _lineOf;
+    private readonly IReadOnlyList<(string Key, string Label)> _keys;
+    private readonly Action<SKCanvas, SKRect>? _paintPreview;
+    private IReadOnlyList<PickerChip> _chips = [];
+    private int? _cachedChipType;
+    private bool _cachedChipFilter;
+    private bool _chipsReady;
     private bool _filterOn;
     // Lists of moves can be cut to one type (X): every type present in the list is offered.
     private readonly bool _hasTypes;
@@ -90,6 +92,10 @@ public sealed partial class PickerMenu : IPadHandler
     private bool _stopped; // the finger came down on the list still moving
     private float _velocity; // design pixels per millisecond, for the fling
     private VsyncLoop? _fling;
+
+    private static readonly Action<SKCanvas, SKRect, int> DrawCategoryPlate =
+        static (canvas, rect, category) => PickerCard.CategoryPlate(canvas, rect, (MoveCategory)category);
+    private static readonly Action<SKCanvas, SKRect, int> DrawTypePlate = TypePlates.Paint;
 
     public static Task<PickItem?> ShowAsync(Grid host, string title, IReadOnlyList<PickItem> items, int? currentId = null,
         PickerPreview? preview = null, PickerFilter? filter = null) =>
@@ -111,6 +117,9 @@ public sealed partial class PickerMenu : IPadHandler
         _hasTypes = items.Count(x => x.TypeId is not null) > 1;
         _detailRows = items.Any(x => x.Detail is not null);
         _icons = items.Any(x => !string.IsNullOrEmpty(x.IconPath));
+        _keys = MakeKeys();
+        _lineOf = LineOf;
+        _paintPreview = livePreview?.Paint is { } paint ? (c, r) => paint(c, r, Invalidate) : null;
         _filtered = Filter("");
         _router = IPlatformApplication.Current?.Services.GetService<GamepadRouter>();
 
@@ -123,6 +132,7 @@ public sealed partial class PickerMenu : IPadHandler
 
         _finger = new(Invalidate);
         if (_touch) _board = new(_canvas, Invalidate) { Busy = () => _busy || _closed };
+        _ = new FrameInvalidator(_canvas, ClearLineCache);
         _canvas.PaintSurface += PaintGuard.Wrap("PickerMenu.OnPaint", OnPaint);
         _canvas.Touch += TouchGuard.Wrap("PickerMenu.OnTouch", OnTouch);
         _overlay = Kit.AttachOverlay(host, _canvas);
@@ -157,58 +167,77 @@ public sealed partial class PickerMenu : IPadHandler
     private PickerLine LineOf(int index)
     {
         var item = _filtered[index];
-        if (_lines.TryGetValue(item, out var line)) return line;
-        line = new PickerLine(item.Name, item.Detail, IconOf(item.IconPath),
+        if (_lines.TryGetValue(item, out var cached)) return cached;
+        var icon = IconOf(item.IconPath, item.FallbackIconPath);
+        var line = new PickerLine(item.Name, item.Detail, icon,
             item.TypeId is { } t ? TypeFacts.Name(t) : null,
             item.TypeId is { } tc ? InfoKit.TypeColor(tc).ToSKColor() : null,
             item.Category is { } k ? (int)k : null,
             item.Tag, item.TagColor?.ToSKColor(), item.Muted, item.TypeId) { Marks = item.Marks };
+        // Pending rows are cached too: the frame subscription clears this small cache when
+        // their icon arrives, rather than rebuilding the same line on every frame.
+        if (_lines.Count >= MaximumCachedLines && _lineEviction.TryDequeue(out var oldest)) _lines.Remove(oldest);
         _lines[item] = line;
+        _lineEviction.Enqueue(item);
         return line;
     }
 
-    private static SKImage? IconOf(string? path)
+    private void ClearLineCache()
     {
-        if (string.IsNullOrEmpty(path)) return null;
-        lock (Icons)
-        {
-            if (Icons.TryGetValue(path, out var cached)) return cached;
-            SKImage? image = null;
-            try
-            {
-                using var bitmap = File.Exists(path) ? SKBitmap.Decode(path) : null;
-                if (bitmap is not null)
-                {
-                    // Cropped to the opaque pixels so the art fills its box in whole steps.
-                    var all = new SKRectI(0, 0, bitmap.Width, bitmap.Height);
-                    var bounds = StoragePaint.OpaqueBounds(bitmap, all);
-                    using var whole = SKImage.FromBitmap(bitmap);
-                    image = Kit.SubsetOf(whole, bounds.IsEmpty ? all : bounds);
-                }
-            }
-            catch (Exception) { image = null; }
-            Icons[path] = image;
-            return image;
-        }
+        _lines.Clear();
+        _lineEviction.Clear();
     }
 
-    private PickerScene Scene()
+    private IReadOnlyList<(string Key, string Label)> MakeKeys()
     {
-        var chips = new List<PickerChip>();
-        if (_hasTypes)
-            chips.Add(new PickerChip(_typeFilter is { } t ? TypeFacts.Name(t) : "All types", _typeFilter is not null,
-                _typeFilter is { } tc ? InfoKit.TypeColor(tc).ToSKColor() : null));
-        if (_filter is not null) chips.Add(new PickerChip(_filter.OnLabel, _filterOn));
-        var keys = new List<(string, string)> { ("A", "Choose") };
+        var keys = new List<(string Key, string Label)> { ("A", "Choose") };
         if (_hasTypes) keys.Add(("X", "Type"));
         if (_filter is not null) keys.Add(("Y", _filter.OnLabel));
         keys.Add(("-", "Search"));
         keys.Add(("LR", "Page"));
         keys.Add(("B", "Back"));
-        Action<SKCanvas, SKRect>? paint = _livePreview?.Paint is { } own ? (c, r) => own(c, r, Invalidate) : null;
-        return new PickerScene(_title, _query, _filtered.Count, LineOf, _index, _offset, chips, keys,
-            _detailRows, _icons, _livePreview is not null, (c, r, k) => PickerCard.CategoryPlate(c, r, (MoveCategory)k),
-            TypePlates.Paint, paint);
+        return keys.ToArray();
+    }
+
+    private IReadOnlyList<PickerChip> Chips()
+    {
+        if (_chipsReady && _cachedChipType == _typeFilter && _cachedChipFilter == _filterOn) return _chips;
+        var chips = new List<PickerChip>(2);
+        if (_hasTypes)
+            chips.Add(new PickerChip(_typeFilter is { } type ? TypeFacts.Name(type) : "All types", _typeFilter is not null,
+                _typeFilter is { } colorType ? InfoKit.TypeColor(colorType).ToSKColor() : null));
+        if (_filter is not null) chips.Add(new PickerChip(_filter.OnLabel, _filterOn));
+        _chips = chips.ToArray();
+        _cachedChipType = _typeFilter;
+        _cachedChipFilter = _filterOn;
+        _chipsReady = true;
+        return _chips;
+    }
+
+    private static SKImage? IconOf(string? path, string? fallbackPath = null)
+    {
+        if (!string.IsNullOrEmpty(path) && PackageAssetCache.GetFile("picker-icon:" + path, path, DecodePickerIcon) is { } image)
+            return image;
+        return !string.IsNullOrEmpty(fallbackPath) && fallbackPath != path
+            ? PackageAssetCache.GetFile("picker-icon:" + fallbackPath, fallbackPath, DecodePickerIcon)
+            : null;
+
+        static SKImage? DecodePickerIcon(byte[] bytes)
+        {
+            using var bitmap = AssetDecodeGate.DecodeScaled(bytes, 256);
+            if (bitmap is null) return null;
+            // Cropped to the opaque pixels so the art fills its box in whole steps.
+            var all = new SKRectI(0, 0, bitmap.Width, bitmap.Height);
+            var bounds = StoragePaint.OpaqueBounds(bitmap, all);
+            using var whole = SKImage.FromBitmap(bitmap);
+            return Kit.SubsetOf(whole, bounds.IsEmpty ? all : bounds);
+        }
+    }
+
+    private PickerScene Scene()
+    {
+        return new PickerScene(_title, _query, _filtered.Count, _lineOf, _index, _offset, Chips(), _keys,
+            _detailRows, _icons, _livePreview is not null, DrawCategoryPlate, DrawTypePlate, _paintPreview);
     }
 
     private PickItem? Current => _index >= 0 && _index < _filtered.Count ? _filtered[_index] : null;
@@ -237,10 +266,17 @@ public sealed partial class PickerMenu : IPadHandler
     private void Light(SKCanvas c, SKImageInfo info, PickerHits hits)
     {
         if (_busy || _finger.Pressed is not { } at) return;
-        SKRect Under(IEnumerable<SKRect> places) => places.FirstOrDefault(r => r.Contains(at));
-        var key = Under(hits.Keys.Select(k => k.Rect));
-        var row = key.IsEmpty && !_stopped && hits.List.Contains(at) ? Under(hits.Rows.Select(r => r.Rect)) : SKRect.Empty;
-        var chip = key.IsEmpty && row.IsEmpty ? Under(hits.Chips) : SKRect.Empty;
+        var key = SKRect.Empty;
+        foreach (var place in hits.Keys)
+            if (place.Rect.Contains(at)) { key = place.Rect; break; }
+        var row = SKRect.Empty;
+        if (key.IsEmpty && !_stopped && hits.List.Contains(at))
+            foreach (var place in hits.Rows)
+                if (place.Rect.Contains(at)) { row = place.Rect; break; }
+        var chip = SKRect.Empty;
+        if (key.IsEmpty && row.IsEmpty)
+            foreach (var place in hits.Chips)
+                if (place.Contains(at)) { chip = place; break; }
         var lit = !key.IsEmpty ? key : !row.IsEmpty ? row : chip;
         if (lit.IsEmpty) return;
         c.Save();
@@ -269,7 +305,7 @@ public sealed partial class PickerMenu : IPadHandler
 
     // Over the save page the list opens on the page itself, beside the disc.
     private PickerHits Paint(SKCanvas canvas, SKImageInfo info) =>
-        SaveDial.Over(_host) ? SaveDial.PaintPick(canvas, info, Scene()) : PickerCard.Paint(canvas, info, Scene());
+        SaveDial.Over(_host) ? SaveDial.PaintPick(canvas, info, Scene()) : PickerCard.Paint(canvas, info, Scene(), _paintScratch);
 
     private static SKCanvas ClearAndGet(SKPaintSurfaceEventArgs args)
     {

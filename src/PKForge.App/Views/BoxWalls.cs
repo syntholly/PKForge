@@ -1,3 +1,4 @@
+using PKForge.App.Services;
 using PKForge.Chrome;
 using PKForge.Domain;
 using PKForge.Engine;
@@ -50,12 +51,18 @@ internal static class BoxWalls
         {
             wall = await Task.Run(async () =>
             {
-                await using var stream = await FileSystem.OpenAppPackageFileAsync($"wallpapers/{asset}.png");
-                using var bitmap = SKBitmap.Decode(stream);
-                return bitmap is null ? null : new DialWall(SKImage.FromBitmap(bitmap), StoragePaint.AverageColor(bitmap));
+                await using var stream = await FileSystem.OpenAppPackageFileAsync($"wallpapers/{asset}.png").ConfigureAwait(false);
+                using var copy = new MemoryStream();
+                await stream.CopyToAsync(copy).ConfigureAwait(false);
+                var bytes = copy.ToArray();
+                return await AssetDecodeGate.RunAsync<DialWall?>(() =>
+                {
+                    using var bitmap = SKBitmap.Decode(bytes);
+                    return bitmap is null ? null : new DialWall(SKImage.FromBitmap(bitmap), StoragePaint.AverageColor(bitmap));
+                }).ConfigureAwait(false);
             });
         }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { }
+        catch (Exception error) when (error is IOException or FileNotFoundException or ArgumentException) { }
         MainThread.BeginInvokeOnMainThread(() =>
         {
             Made[asset] = wall;

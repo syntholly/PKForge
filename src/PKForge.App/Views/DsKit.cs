@@ -1,3 +1,4 @@
+using PKForge.App.Services;
 using PKForge.App.Theme;
 using PKForge.Chrome;
 using SkiaSharp;
@@ -406,21 +407,6 @@ public static class DsChrome
     /// <summary>The month a seasonal backdrop is painted for: the device's.</summary>
     private static int BackdropMonth() => DateTime.Now.Month;
 
-    private static readonly Dictionary<string, SKImage?> ThemeArtCache = new();
-
     /// <summary>A color scheme's pixel art (ui/theme/{name}.png), loaded once; null for no name.</summary>
-    public static SKImage? ThemeArt(string? name)
-    {
-        if (name is null) return null;
-        if (ThemeArtCache.TryGetValue(name, out var image)) return image;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/theme/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { image = null; }
-        ThemeArtCache[name] = image;
-        return image;
-    }
+    public static SKImage? ThemeArt(string? name) => name is null ? null : PackageAssetCache.ImageScaled($"ui/theme/{name}.png", 1024);
 }

@@ -77,7 +77,6 @@ internal static partial class EditorLab
     private const float Pitch = 6;
     private static float W => UiScale.DesignWidth;
     private static ColorTheme T => ColorTheme.Current;
-    private static readonly Dictionary<string, SKBitmap?> Arts = new(StringComparer.Ordinal);
 
     // The theme's own hue, pushed to a projector's saturation.
     private static SKColor Tone(float shift, float saturation, float value, byte alpha = 0xFF)
@@ -739,17 +738,7 @@ internal static partial class EditorLab
 
     // ---------- Awards ----------
 
-    private static SKBitmap? Art(string? path)
-    {
-        if (path is null) return null;
-        lock (Arts)
-        {
-            if (Arts.TryGetValue(path, out var known)) return known;
-            SKBitmap? loaded = null;
-            try { loaded = SKBitmap.Decode(path); } catch (Exception) { loaded = null; }
-            return Arts[path] = loaded;
-        }
-    }
+    private static RibbonArtImage? Art(string? asset) => AwardsEditor.RibbonImage(asset);
 
     private static void AwardsPage(SKCanvas c, LabAwards page, string cursor, Dictionary<string, SKRect> stops)
     {
@@ -776,7 +765,7 @@ internal static partial class EditorLab
             }
             if (Art(ribbon.Art) is { } art)
             {
-                var image = SpriteImages.Of(art);
+                var image = art.Image;
                 var at = PixelFit.Rect(image, SKRect.Inflate(r, -5, -5));
                 using var faded = new SKPaint { Color = SKColors.White.WithAlpha((byte)(has ? 0xFF : 0x46)) };
                 c.DrawImage(image, at, PixelFit.Sampling(image, at), faded);

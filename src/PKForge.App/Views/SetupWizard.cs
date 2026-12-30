@@ -119,6 +119,7 @@ internal sealed partial class SetupWizard : ISystemBackHandler, IPadSounds
 
     private void Detach()
     {
+        _pacer?.Pause();
         (_view?.Parent as ViewGroup)?.RemoveView(_view);
         _canvas?.Handler?.DisconnectHandler();
         (_canvas, _view) = (null, null);
@@ -128,12 +129,14 @@ internal sealed partial class SetupWizard : ISystemBackHandler, IPadSounds
     private async Task AsideAsync(Func<Task> window)
     {
         if (_view is { } view) view.Visibility = ViewStates.Gone;
+        _pacer?.Pause();
         _router?.Remove(this);
         try { await window(); }
         finally
         {
             if (_view is { } back) back.Visibility = ViewStates.Visible;
             _router?.Push(this);
+            _pacer?.Resume();
             Redraw();
         }
     }

@@ -120,7 +120,11 @@ public sealed partial class SaveLibraryPage
         var chips = _viewModel.Chips.ToList();
         a.Layer("top", string.Join('|', chips.Select(chip => $"{chip.Label} {chip.Count}")) + _viewModel.ChipIndex, b =>
         {
-            b.A.Text("Saves", 62, 21, Tone.Rim, 24, shade: Tone.Shade);
+            b.A.Text("Saves", 18, 21, Tone.Rim, 24, shade: Tone.Shade);
+            var find = DialArt.Lean(91, 138, 1, 43, -8, 2);
+            b.A.Plate(find, DialPlate.Cold);
+            b.A.Text("Find", 114, 22, Tone.ColdInk, 18, SKTextAlign.Center, Tone.Shade);
+            b.Hit(DialArt.Lean(90, 139, 0, 45, -8, 0), () => SearchAsync().Observe("saves", ReportError));
             var x = 142f;
             for (var i = 0; i < chips.Count; i++)
             {

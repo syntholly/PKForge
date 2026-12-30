@@ -1,3 +1,4 @@
+using PKForge.App.Services;
 using PKForge.Chrome;
 using SkiaSharp;
 
@@ -9,8 +10,6 @@ namespace PKForge.App.Views;
 /// </summary>
 internal static class SymbolArt
 {
-    private static readonly Dictionary<string, SKImage?> Images = new(StringComparer.Ordinal);
-
     private static string? NameOf(char sign) => sign switch
     {
         '✓' => "legal",
@@ -41,16 +40,6 @@ internal static class SymbolArt
         return true;
     }
 
-    private static SKImage? ImageOf(string name)
-    {
-        if (Images.TryGetValue(name, out var known)) return known;
-        SKImage? image = null;
-        try
-        {
-            using var bitmap = SKBitmap.Decode(PksmIcons.GetPng(name, PksmIcons.White));
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException or ArgumentException) { }
-        return Images[name] = image;
-    }
+    private static SKImage? ImageOf(string name) =>
+        PksmIcons.Bitmap(name, PksmIcons.White) is { } bitmap ? SpriteImages.Of(bitmap) : null;
 }

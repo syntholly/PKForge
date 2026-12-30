@@ -215,7 +215,7 @@ public static class BoxGridRenderer
     /// badge, and the mark on a locked Bank box.</summary>
     public static void DrawPadlock(SKCanvas canvas, SKRect dest)
     {
-        _lockIcon ??= SKBitmap.Decode(PksmIcons.GetPng("padlock", PksmIcons.White));
+        _lockIcon ??= PksmIcons.Bitmap("padlock", PksmIcons.White);
         if (_lockIcon is null) return;
         var size = dest.Width;
         using var gold = new SKPaint { Color = UiTokens.SkShinyGold, IsAntialias = true };
@@ -235,7 +235,7 @@ public static class BoxGridRenderer
     /// </summary>
     public static void DrawHeldItemBadge(SKCanvas canvas, SKRect rect, bool besideLock = false)
     {
-        _itemIcon ??= SKBitmap.Decode(PksmIcons.GetPng("item", PksmIcons.White));
+        _itemIcon ??= PksmIcons.Bitmap("item", PksmIcons.White);
         var cell = Math.Min(rect.Width, rect.Height);
         var pad = cell * 0.05f;
         // Whole device pixels so the 16-px-grid glyph stays pixel-crisp under nearest sampling.

@@ -1,3 +1,4 @@
+using PKForge.App.Services;
 using SkiaSharp;
 
 namespace PKForge.App.Views;
@@ -45,9 +46,15 @@ internal static class EvolutionPictures
         try
         {
             await using var stream = await FileSystem.OpenAppPackageFileAsync(path).ConfigureAwait(false);
-            using var bitmap = SKBitmap.Decode(stream);
-            return bitmap is null ? null : (SKImage.FromBitmap(bitmap), ChipArt.Bounds(bitmap));
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy).ConfigureAwait(false);
+            var bytes = copy.ToArray();
+            return await AssetDecodeGate.RunAsync<(SKImage, SKRectI)?>(() =>
+            {
+                using var bitmap = SKBitmap.Decode(bytes);
+                return bitmap is null ? null : (SKImage.FromBitmap(bitmap), ChipArt.Bounds(bitmap));
+            }).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is IOException or Java.IO.IOException) { return null; }
+        catch (Exception error) when (error is IOException or Java.IO.IOException or ArgumentException) { return null; }
     }
 }

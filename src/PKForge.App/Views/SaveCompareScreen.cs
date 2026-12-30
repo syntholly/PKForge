@@ -11,9 +11,9 @@ namespace PKForge.App.Views;
 public sealed record SaveCompareAnswer(SaveLibraryRow? Open, bool Wrote);
 
 /// <summary>
-/// Two saves of one game as two wheels. What both hold is where the wheels cross; what only one holds
-/// rides on that one's rim. Linked: the same adventure. Apart: two adventures. One over the other: the
-/// same save. L and R bring the next file in front of the first one.
+/// Two linked saves as two wheels. Same-title comparisons show their relationship and compare shared
+/// progress directly; different titles keep their own progress scales. What both hold is where the
+/// wheels cross. L and R bring the next file in front of the first one.
 /// </summary>
 internal sealed partial class SaveCompareScreen : DialScreen<SaveCompareAnswer>
 {
@@ -37,7 +37,7 @@ internal sealed partial class SaveCompareScreen : DialScreen<SaveCompareAnswer>
     }
 
     /// <summary>The first file and one of the others, as far as they are known.</summary>
-    private sealed record Pair(int Serial, Shape Shape, Rider First, Rider Other, SaveMeeting? Met, bool Same)
+    private sealed record Pair(int Serial, Shape Shape, Rider First, Rider Other, SaveMeeting? Met, bool Same, bool SameTitle)
     {
         public Rider this[int side] => side == 0 ? First : Other;
         public bool Linked => Shape is Shape.Linked;
@@ -181,7 +181,8 @@ internal sealed partial class SaveCompareScreen : DialScreen<SaveCompareAnswer>
         ReadSave? here;
         lock (_read) here = _read.GetValueOrDefault(_first.Entry.Save.DocumentId);
         return new Pair(++_serial, Shape.Reading,
-            here is null ? new Rider(_first, first) : Whole(_first, first, here), new Rider(_others[_index], other), null, false);
+            here is null ? new Rider(_first, first) : Whole(_first, first, here), new Rider(_others[_index], other), null, false,
+            SameTitle(_first.Entry.Save, _others[_index].Entry.Save));
     }
 
     private static Rider Whole(SaveLibraryRow row, string name, ReadSave read) => new(row, name) { Read = read, Rim = read.Mons, Words = "Pokémon" };
@@ -196,17 +197,24 @@ internal sealed partial class SaveCompareScreen : DialScreen<SaveCompareAnswer>
             here = _read.GetValueOrDefault(_first.Entry.Save.DocumentId);
             there = _read.GetValueOrDefault(Other.DocumentId);
         }
+        var sameTitle = SameTitle(_first.Entry.Save, _others[_index].Entry.Save);
         Rider Alone(SaveLibraryRow row, string name, ReadSave? read) => read is null ? new(row, name) { Lost = true } : Whole(row, name, read);
         if (here is null || there is null)
-            return new Pair(++_serial, Shape.Apart, Alone(_first, first, here), Alone(_others[_index], other, there), null, false);
+            return new Pair(++_serial, Shape.Apart, Alone(_first, first, here), Alone(_others[_index], other, there), null, false, sameTitle);
         var met = SaveMatch.Meet(here.Mons, there.Mons, SaveRosters.SameFamily);
+        if (!sameTitle)
+            return new Pair(++_serial, Shape.Apart, Whole(_first, first, here), Whole(_others[_index], other, there), met, false, false);
         var kin = SaveMatch.KinshipOf(here.Facts, there.Facts, met, here.Snapshot.OriginalBytes.Span.SequenceEqual(there.Snapshot.OriginalBytes.Span));
         if (kin == SaveKinship.TwoAdventures)
-            return new Pair(++_serial, Shape.Apart, Whole(_first, first, here), Whole(_others[_index], other, there), met, false);
+            return new Pair(++_serial, Shape.Apart, Whole(_first, first, here), Whole(_others[_index], other, there), met, false, true);
         Rider Only(SaveLibraryRow row, string name, ReadSave read, IReadOnlyList<RosterMon> mons) => new(row, name) { Read = read, Rim = mons, Words = "only here" };
         return new Pair(++_serial, kin == SaveKinship.SameAdventure ? Shape.Linked : Shape.One,
-            Only(_first, first, here, met.OnlyInFirst), Only(_others[_index], other, there, met.OnlyInSecond), met, kin == SaveKinship.SameSave);
+            Only(_first, first, here, met.OnlyInFirst), Only(_others[_index], other, there, met.OnlyInSecond), met, kin == SaveKinship.SameSave, true);
     }
+
+    private static bool SameTitle(DetectedSave first, DetectedSave second) =>
+        first.Generation == second.Generation
+        && string.Equals(first.Identity?.GameLabel ?? first.GameLabel, second.Identity?.GameLabel ?? second.GameLabel, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Shows another pair: the cursors stay on who they were on when they are still there.</summary>
     /// <param name="way">Which way the files turned; 0 when they stayed.</param>

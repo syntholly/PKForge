@@ -29,6 +29,7 @@ public sealed partial class SaveLibraryPage : ContentPage, IPadHandler
     // The first row shown; between two rows after a finger moved the list.
     private float _top;
     private int _visible = 7;
+    private Task _loadTask = Task.CompletedTask;
     private readonly FingerTracker _tabFinger = new();
     private readonly FingerTracker _finger = new();
     private readonly TouchScroller _scroller;
@@ -42,6 +43,9 @@ public sealed partial class SaveLibraryPage : ContentPage, IPadHandler
 
     /// <summary>Set by Home: opens a save in the box browser once this page has closed.</summary>
     public Func<DetectedSave, Task>? OpenSave { get; set; }
+
+    /// <summary>Set by Home: opens the Bank on a selected search result once this page has closed.</summary>
+    public Func<BankEntry, Task>? OpenBankEntry { get; set; }
 
     public SaveLibraryPage(SaveLibraryViewModel viewModel, ISpriteService sprites)
     {
@@ -98,6 +102,7 @@ public sealed partial class SaveLibraryPage : ContentPage, IPadHandler
             ("X", "Card", () => OnPadButton(PadButton.X)),
             ("Y", "Snapshot", () => OnPadButton(PadButton.Y)),
             ("LR", "Filter", () => OnPadButton(PadButton.R)),
+            ("SEL", "Find", () => OnPadButton(PadButton.Select)),
             ("+", "Hall of Fame", () => OnPadButton(PadButton.Start)),
             ("B", "Back", () => OnPadButton(PadButton.B)));
 
@@ -121,7 +126,7 @@ public sealed partial class SaveLibraryPage : ContentPage, IPadHandler
         base.OnAppearing();
         TouchMode.Changed += Dress;
         Dress();
-        _ = _viewModel.LoadAsync();
+        _loadTask = _viewModel.LoadAsync();
         IPlatformApplication.Current?.Services.GetService<GamepadRouter>()?.Push(this);
     }
 
@@ -435,6 +440,19 @@ public sealed partial class SaveLibraryPage : ContentPage, IPadHandler
         if (OpenSave is not null) await OpenSave(save);
     }
 
+    private async Task SearchAsync()
+    {
+        await _loadTask;
+        var bank = IPlatformApplication.Current?.Services.GetService<IBankService>();
+        await CollectionSearchWindow.ShowAsync(_hostGrid, _viewModel, bank, OpenAsync, async entry =>
+        {
+            if (_leaving) return;
+            _leaving = true;
+            await Navigation.PopAsync(false);
+            if (OpenBankEntry is not null) await OpenBankEntry(entry);
+        });
+    }
+
     /// <summary>What a button asked for stopped on an error: said at once, not left to look like a dead button.</summary>
     private void ReportError(Exception error) => _toast.Show(ErrorText.Plain(error), NoticeTone.Problem);
 
@@ -467,6 +485,7 @@ public sealed partial class SaveLibraryPage : ContentPage, IPadHandler
                 if (row is not null) ShowCardAsync(row).Observe("saves", ReportError);
                 return true;
             case PadButton.Start: MuseumAsync().Observe("saves", ReportError); return true;
+            case PadButton.Select: SearchAsync().Observe("saves", ReportError); return true;
             case PadButton.L: SelectChip(_viewModel.ChipIndex - 1); return true;
             case PadButton.R: SelectChip(_viewModel.ChipIndex + 1); return true;
             case PadButton.B: _ = Navigation.PopAsync(); return true;

@@ -16,9 +16,7 @@ public static class AboutPopup
         var version = AppInfo.Current.VersionString;
         var diagnostic = AppInfo.Current.PackageName?.EndsWith(".debug", StringComparison.OrdinalIgnoreCase) == true;
 
-        SKImage? logo = null;
-        if (ThemeLogo.Png() is { } png) logo = SKImage.FromEncodedData(png);
-        var scene = new AboutScene(logo, diagnostic ? $"v{version} · diagnostic" : $"v{version}");
+        var scene = new AboutScene(diagnostic ? $"v{version} · diagnostic" : $"v{version}");
 
         var canvas = new SKCanvasView { EnableTouchEvents = true };
         var finger = new FingerTracker();
@@ -33,7 +31,6 @@ public static class AboutPopup
             closed = true;
             host.Remove(overlay);
             pad?.Dispose();
-            logo?.Dispose();
             result.TrySetResult();
         }
 

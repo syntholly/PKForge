@@ -2177,6 +2177,12 @@ public sealed class SaveEngineSession : ISaveEngineSession
         return names.Contains(null!) ? [.. names.Select(name => name ?? "")] : names;
     }
 
+    public MachineMoveInfo? GetMachineMove(int itemId)
+    {
+        ThrowIfDisposed();
+        return MachineMoveService.ForSave(_save, itemId);
+    }
+
     public IReadOnlyList<int> GetPouchLegalItems(string pouchName)
     {
         ThrowIfDisposed();

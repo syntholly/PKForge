@@ -13,7 +13,6 @@ public static class AutopilotArt
 {
     private static readonly Dictionary<string, SKBitmap?> Games = new(StringComparer.Ordinal);
     private static readonly Dictionary<string, SKBitmap?> Heroes = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, SKBitmap?> Icons = new(StringComparer.Ordinal);
     private static readonly HashSet<string> Loading = new(StringComparer.Ordinal);
     private static readonly List<Action> Waiters = [];
     private static readonly object Gate = new();
@@ -21,7 +20,6 @@ public static class AutopilotArt
     // Icons are tinted with theme colors (PksmIcons): a new theme starts a new icon cache.
     static AutopilotArt()
     {
-        ColorTheme.Changed += () => { lock (Gate) Icons.Clear(); };
         ArtMemory.OnTrim(Gate, static () => { lock (Gate) { Games.Clear(); Heroes.Clear(); } });
     }
 
@@ -55,7 +53,11 @@ public static class AutopilotArt
             SKBitmap? decoded = null;
             try
             {
-                if (await find(artLabel).ConfigureAwait(false) is { } path) decoded = SKBitmap.Decode(path);
+                if (await find(artLabel).ConfigureAwait(false) is { } path)
+                {
+                    var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+                    decoded = await AssetDecodeGate.RunAsync(() => SKBitmap.Decode(bytes)).ConfigureAwait(false);
+                }
                 // Its image then shares the pixels instead of copying them.
                 decoded?.SetImmutable();
             }
@@ -76,30 +78,8 @@ public static class AutopilotArt
         return null;
     }
 
-    /// <summary>A PKSM pixel icon, tinted, as a bitmap (decoded once per color theme: some tints are theme colors).</summary>
-    public static SKBitmap? Icon(string name, string tint = PksmIcons.White)
-    {
-        var key = $"{name}|{tint}|{ColorTheme.Version}";
-        lock (Gate)
-        {
-            if (Icons.TryGetValue(key, out var cached)) return cached;
-        }
-        SKBitmap? bitmap;
-        try
-        {
-            if (name.StartsWith("ui:", StringComparison.Ordinal))
-            {
-                // A raw PKSM asset with its authored colors (checkboxes).
-                using var stream = FileSystem.OpenAppPackageFileAsync($"ui/pksm/{name[3..]}").GetAwaiter().GetResult();
-                bitmap = SKBitmap.Decode(stream);
-            }
-            else bitmap = SKBitmap.Decode(PksmIcons.GetPng(name, tint));
-            bitmap?.SetImmutable();
-        }
-        catch { bitmap = null; }
-        lock (Gate) Icons[key] = bitmap;
-        return bitmap;
-    }
+    /// <summary>A PKSM pixel icon, tinted, as a bitmap; package reads and decoding happen off the UI thread.</summary>
+    public static SKBitmap? Icon(string name, string tint = PksmIcons.White) => PksmIcons.Bitmap(name, tint);
 
     public static void DrawIcon(SKCanvas c, string name, SKRect r, string tint = PksmIcons.White, byte alpha = 0xFF)
     {

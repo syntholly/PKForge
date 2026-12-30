@@ -41,6 +41,7 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
     private string? _family;
     private IReadOnlyList<string> _names = [];
     private IReadOnlyList<BagPouch> _bag = [];
+    private readonly Dictionary<(string DocumentId, int ItemId), MachineMoveInfo?> _machineFacts = [];
 
     private List<string?> _tabs = [null];
     private int _tab;
@@ -193,6 +194,7 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
             _view = session;
             _target = target;
             _targetTitle = target.GameLabel;
+            _machineFacts.Clear();
             _trainer = Trainer(session);
             LoadView();
             // The maker follows the game chosen here: items made for another family would not
@@ -252,12 +254,58 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
 
     private string ItemName(int id) => id < _names.Count && _names[id].Length > 0 ? _names[id] : $"#{id}";
 
+    private MachineMoveInfo? Machine(ItemBankLine line)
+    {
+        if (line.Bag is { } bag && _view is { } session && _target is { } target)
+        {
+            var key = (target.DocumentId, bag.Id);
+            if (_machineFacts.TryGetValue(key, out var known)) return known;
+            var move = session.GetMachineMove(bag.Id);
+            _machineFacts[key] = move;
+            return move;
+        }
+        return line.Bank is { } row ? MachineMoveService.ForBank(row.Entry.Key, ItemBankShelf.LatestGame(row.Entry)) : null;
+    }
+
+    private static MachineMoveInfo? Machine(ItemBankCatalogItem item) =>
+        MachineMoveService.ForBank(item.Recipe.Key, item.Recipe.Game);
+
+    private bool MatchesQuery(ItemBankLine line)
+    {
+        var needle = ItemBankKeys.NameKey(_query);
+        bool Has(string? text) => !string.IsNullOrEmpty(text)
+            && ItemBankKeys.NameKey(text).Contains(needle, StringComparison.Ordinal);
+        var machine = Machine(line);
+        return Has(line.Name) || Has(line.Bank?.Entry.Name) || Has(machine?.MachineName) || Has(machine?.MoveName);
+    }
+
+    private bool MatchesQuery(ItemBankCatalogItem item)
+    {
+        var needle = ItemBankKeys.NameKey(_makeQuery);
+        bool Has(string? text) => !string.IsNullOrEmpty(text)
+            && ItemBankKeys.NameKey(text).Contains(needle, StringComparison.Ordinal);
+        var machine = Machine(item);
+        return Has(item.Recipe.Name) || Has(item.EnglishName) || Has(machine?.MoveName);
+    }
+
+    private static IReadOnlyList<string> About(MachineMoveInfo machine)
+    {
+        var fact = machine.Move;
+        var text = $"{machine.MoveName} · {TypeFacts.Name(fact.Type)} · {TypeFacts.CategoryName(fact.Category)}. Ref Pow {InfoKit.Power(fact.Power)} · Ref Acc {InfoKit.Accuracy(fact.Accuracy)} · PP {fact.PP}.";
+        const float width = 208;
+        var lines = SummaryInk.Wrap(text, 12, width);
+        return lines.Count <= 2 ? lines : [lines[0], ChipArt.Fit(string.Join(' ', lines.Skip(1)), width)];
+    }
+
+    private static string Description(MachineMoveInfo machine) =>
+        string.IsNullOrWhiteSpace(machine.Move.Effect) ? "No reference description available." : $"Reference effect: {machine.Move.Effect}";
+
     /// <summary>The list for the pouch, search and sort; the cursor stays in range.</summary>
     private void Rebuild()
     {
         if (_tab >= _tabs.Count) _tab = 0;
         var pouch = _tabs[_tab];
-        var bank = ItemBankShelf.Rows(_bank, pouch, _query, _sort,
+        var bank = ItemBankShelf.Rows(_bank, pouch, string.Empty, _sort,
             _view is null ? null : key => _places.GetValueOrDefault(key), _family,
             (entry, place) => place is { } p ? ItemName(p.ItemId) : entry.Name);
         var bag = new List<ItemBagItem>();
@@ -265,7 +313,8 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
             foreach (var p in _bag.Where(p => pouch is null || p.Name == pouch))
                 foreach (var item in p.Items.Where(i => i.Count > 0))
                     bag.Add(new ItemBagItem(p.Name, item.Id, item.Count, ItemName(item.Id), Kept(session, p.Name, item.Id)));
-        _lines = ItemBankShelf.Lines(bank, bag, _query, _sort);
+        var allLines = ItemBankShelf.Lines(bank, bag, string.Empty, _sort);
+        _lines = _query.Length == 0 ? allLines : [.. allLines.Where(MatchesQuery)];
         _views = [.. _lines.Select(l => new ItemView(l.Name, l.Bank?.Entry.Name ?? l.Name, l.Banked, l.InBag, Note(l),
             l.Bank?.Reason is not null || l.Bank is null && l.Bag?.Kept is not null))];
         _cursor = Math.Clamp(_cursor, 0, Math.Max(0, _lines.Count - 1));
@@ -384,7 +433,7 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
             Ticks = ticks,
             Say = _push != 0
                 ? [refusal ?? (_push > 0 ? $"Send {_push} to {game}" : $"Take {-_push} from {game}")]
-                : line is null ? EmptyHint() : About(line.Bank?.Entry.Name ?? line.Name),
+                : line is null ? EmptyHint() : Machine(line) is { } machine ? About(machine) : About(line.Bank?.Entry.Name ?? line.Name),
             Empty = _query.Length > 0 ? $"No \"{_query}\"" : "Nothing here",
             Legs = [new("key:+", "Make items"), new("key:-", "Search"), new("key:Y", _sort switch { ItemBankSort.Count => "By count", ItemBankSort.Recent => "Latest", ItemBankSort.Game => "By game", _ => "By name" })],
             Leg = 0,
@@ -435,18 +484,20 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
         if (_making)
         {
             var item = MakeItem;
+            var machine = item is null ? null : Machine(item);
             _lower.Show(PouchOf(_makeTabs[_makeTab], 0).Title, "In the Bank", "", _makeViews, _makeCursor,
                 item is null ? "" : $"{BagPouchLooks.Of(item.Pouch).Title} · up to {item.Recipe.StackCap}",
                 item is null ? "" : ItemBankKeys.IsMachineKey(item.Recipe.Key) ? "Goes to these games only" : $"Gen {item.Recipe.Generation} games and later",
-                item is null ? "" : Text(item.EnglishName) ?? "");
+                item is null ? "" : machine is not null ? Description(machine) : Text(item.EnglishName) ?? "");
             return;
         }
         var line = Line;
         var pouch = line?.Bag?.Pouch ?? line?.Bank?.Place?.Pouch;
+        var details = line is null ? null : Machine(line);
         _lower.Show(PouchOf(_tabs[_tab], 0).Title, _targetTitle is null ? "In the Bank" : "Bank above", _targetTitle is null ? "" : $"{Short(_targetTitle)} below", _views, _cursor,
             line is null ? "" : pouch is null ? line.Name : $"{line.Name} · {BagPouchLooks.Of(pouch).Title}",
             line?.Bank is { } row ? $"From {ItemBankShelf.Origins(row.Entry)}" : "",
-            line is null ? "" : line.Bank?.Reason ?? line.Bag?.Kept ?? Text(line.Bank?.Entry.Name ?? line.Name) ?? "");
+            line is null ? "" : line.Bank?.Reason ?? line.Bag?.Kept ?? (details is not null ? Description(details) : Text(line.Bank?.Entry.Name ?? line.Name)) ?? "");
     }
 
     /// <summary>A tap below: the cursor goes there.</summary>
@@ -487,7 +538,7 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
             LeftCount = _make,
             RightCount = banked + _make,
             Ticks = _make > 0 ? new ItemTicks(0, _make, banked) : null,
-            Say = _make > 0 ? [refusal ?? $"Make {_make} for the Bank"] : item is null ? ["Try part of its name."] : About(item.EnglishName),
+            Say = _make > 0 ? [refusal ?? $"Make {_make} for the Bank"] : item is null ? ["Try part of its name."] : Machine(item) is { } machine ? About(machine) : About(item.EnglishName),
             Empty = _makeQuery.Length > 0 ? $"No \"{_makeQuery}\"" : "Nothing here",
             Legs = [new("key:+", "Done"), new("key:-", "Search")],
             Leg = 0,
@@ -778,7 +829,8 @@ public sealed partial class ItemBankPage : ContentPage, IPadHandler
     private void RebuildMaker()
     {
         if (_makeTab >= _makeTabs.Count) _makeTab = 0;
-        _makeRows = ItemBankGenerator.Filter(_catalog, i => i.Recipe.Name, i => i.Pouch, _makeTabs[_makeTab], _makeQuery);
+        var rows = ItemBankGenerator.Filter(_catalog, i => i.Recipe.Name, i => i.Pouch, _makeTabs[_makeTab], string.Empty);
+        _makeRows = _makeQuery.Length == 0 ? rows : [.. rows.Where(MatchesQuery)];
         _makeCursor = Math.Clamp(_makeCursor, 0, Math.Max(0, _makeRows.Count - 1));
         _make = 0;
         Rest();

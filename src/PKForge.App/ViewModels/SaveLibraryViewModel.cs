@@ -34,6 +34,25 @@ public sealed record SaveLibraryRow(SaveLibraryEntry Entry, int Snapshots)
 /// <summary>A filter of the library with how many saves it shows.</summary>
 public sealed record SaveLibraryChip(SaveLibraryFilter Filter, string Label, int Count);
 
+/// <summary>One Pokémon found in a linked save or in the Bank.</summary>
+public sealed record CollectionSearchHit(
+    int Species, int Form, bool Shiny, bool IsEgg, string Name, string Location,
+    DetectedSave? Save = null, BankEntry? BankEntry = null)
+{
+    public IReadOnlyList<int>? IVs { get; init; }
+    public int? IVMaximum { get; init; }
+    public int? IVTotal => IVs is { Count: 6 } values ? values.Sum() : null;
+    public double? IVScore => IVTotal is { } total ? total / (double)Math.Max(1, IVMaximum ?? 186) : null;
+    public string? IVSummary => IVs is { Count: 6 } values && IVTotal is { } total
+        ? $"{(IVMaximum == 90 ? "DVs" : "IVs")} {total}/{IVMaximum ?? 186} · {string.Join('/', values)}"
+        : null;
+}
+
+/// <summary>A small cached row for the all-saves search; Pokémon bytes and sessions are never kept.</summary>
+internal readonly record struct CollectionSearchSlot(int Species, int Form, bool Shiny, bool IsEgg, string? Nickname, int Box, int Slot);
+internal readonly record struct CollectionSearchIvKey(string DocumentId, DateTimeOffset? LastModified, int Box, int Slot);
+internal readonly record struct CollectionSearchIv(int[] Values, int Maximum);
+
 /// <summary>
 /// The Saves section: every save file PKForge knows, on the shelf or not, and what the
 /// player can do with one without opening it (snapshot it, hide it, put it back).
@@ -44,6 +63,8 @@ public partial class SaveLibraryViewModel(
     ISafeSaveWriter writer) : ObservableObject
 {
     private IReadOnlyList<SaveLibraryRow> _all = [];
+    private readonly Dictionary<(string DocumentId, DateTimeOffset? LastModified), IReadOnlyList<CollectionSearchSlot>> _searchSlots = [];
+    private readonly Dictionary<CollectionSearchIvKey, CollectionSearchIv> _searchIVs = [];
 
     public ObservableCollection<SaveLibraryRow> Rows { get; } = [];
     public IReadOnlyList<SaveLibraryChip> Chips { get; private set; } = [];
@@ -80,6 +101,8 @@ public partial class SaveLibraryViewModel(
         var active = ChipIndex < Chips.Count ? Chips[ChipIndex].Filter : SaveLibraryFilter.All;
         // A save PKForge wrote meanwhile keeps the date of its scan: what was read of it is read again.
         _insights.Clear();
+        _searchSlots.Clear();
+        _searchIVs.Clear();
         var snapshots = (await backups.ListAsync())
             .Where(point => point.DocumentId is not null && SaveLibrary.IsSnapshot(point.ChangeDescription))
             .GroupBy(point => point.DocumentId!)
@@ -152,12 +175,216 @@ public partial class SaveLibraryViewModel(
 
     /// <summary>The other saves of the same game, to compare <paramref name="row"/> with.</summary>
     public IReadOnlyList<SaveLibraryRow> SameGame(SaveLibraryRow row) =>
-        [.. _all.Where(other => !ReferenceEquals(other.Entry, row.Entry)
-            && other.Entry.Save.Generation == row.Entry.Save.Generation
-            && string.Equals(other.Entry.Save.Identity?.GameLabel ?? other.Title, row.Entry.Save.Identity?.GameLabel ?? row.Title, StringComparison.OrdinalIgnoreCase))];
+        [.. _all.Where(other => other.Entry.Save.DocumentId != row.Entry.Save.DocumentId && SameTitle(other, row))];
+
+    /// <summary>Every other title on the shelf, for a side-by-side game progress comparison.</summary>
+    public IReadOnlyList<SaveLibraryRow> OtherGames(SaveLibraryRow row) =>
+        [.. _all.Where(other => other.Entry.Save.DocumentId != row.Entry.Save.DocumentId && !SameTitle(other, row))];
+
+    /// <summary>Every other save file, whatever game it belongs to.</summary>
+    public IReadOnlyList<SaveLibraryRow> OtherSaves(SaveLibraryRow row) =>
+        [.. _all.Where(other => other.Entry.Save.DocumentId != row.Entry.Save.DocumentId)];
+
+    private static bool SameTitle(SaveLibraryRow first, SaveLibraryRow second) =>
+        first.Entry.Save.Generation == second.Entry.Save.Generation
+        && string.Equals(first.Entry.Save.Identity?.GameLabel ?? first.Title,
+            second.Entry.Save.Identity?.GameLabel ?? second.Title, StringComparison.OrdinalIgnoreCase);
 
     public string SpeciesName(int species) =>
         (uint)species < (uint)data.SpeciesNames.Count && data.SpeciesNames[species].Length > 0 ? data.SpeciesNames[species] : $"#{species}";
+
+    /// <summary>
+    /// Finds a species name, number or nickname across every detected save and the Bank. The
+    /// first search reads each save once; only compact slot facts are cached for this library page.
+    /// </summary>
+    public async Task<IReadOnlyList<CollectionSearchHit>> SearchCollectionAsync(
+        string query, IReadOnlyList<BankEntry> bankEntries, IProgress<string>? progress = null,
+        CancellationToken cancellation = default, IBankService? bankService = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentNullException.ThrowIfNull(bankEntries);
+        query = query.Trim();
+        var hits = new List<CollectionSearchHit>();
+        var saves = _all.Select(row => row.Entry.Save).DistinctBy(save => save.DocumentId).ToArray();
+        for (var i = 0; i < saves.Length; i++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var save = saves[i];
+            progress?.Report($"Reading {save.GameLabel} · {i + 1} of {saves.Length}");
+            var slots = await SearchSlotsAsync(save, query, cancellation);
+            var matching = slots.Where(slot => Matches(query, slot.Species, slot.Nickname)).ToArray();
+            var ivs = await SearchIVsAsync(save, matching, cancellation);
+            var game = save.Identity?.GameLabel ?? save.GameLabel;
+            foreach (var slot in matching)
+            {
+                var speciesName = SpeciesName(slot.Species);
+                var name = NamedAs(slot.Nickname, speciesName);
+                var place = slot.Box < 0 ? "party" : $"Box {slot.Box + 1}, slot {slot.Slot + 1}";
+                var file = save.FileName.Length == 0 ? game : $"{game} · {save.FileName}";
+                CollectionSearchIv? ivFacts = ivs.TryGetValue((slot.Box, slot.Slot), out var foundIv) ? foundIv : null;
+                hits.Add(new CollectionSearchHit(slot.Species, slot.Form, slot.Shiny, slot.IsEgg, name,
+                    $"{file} · {place}", Save: save)
+                {
+                    IVs = ivFacts?.Values,
+                    IVMaximum = ivFacts?.Maximum,
+                });
+            }
+        }
+
+        progress?.Report("Checking the Bank");
+        foreach (var entry in bankEntries)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!Matches(query, entry.Info.Species, entry.Info.Nickname)) continue;
+            var ivs = bankService is null ? null : await SearchBankIvsAsync(bankService, entry, cancellation);
+            var speciesName = SpeciesName(entry.Info.Species);
+            var place = $"PKForge Bank · Box {entry.Box + 1}, slot {entry.Slot + 1}";
+            if (!string.IsNullOrWhiteSpace(entry.Info.SourceName)) place += $" · from {entry.Info.SourceName}";
+            hits.Add(new CollectionSearchHit(entry.Info.Species, entry.Info.Form, entry.Info.Shiny, false,
+                NamedAs(entry.Info.Nickname, speciesName), place, BankEntry: entry)
+            {
+                IVs = ivs?.Values,
+                IVMaximum = ivs?.Maximum,
+            });
+        }
+
+        return [.. hits.OrderBy(hit => hit.Species).ThenBy(hit => hit.Form)
+            .ThenByDescending(hit => hit.IVScore ?? -1).ThenByDescending(hit => hit.Shiny)
+            .ThenBy(hit => hit.Location, StringComparer.OrdinalIgnoreCase)];
+    }
+
+    private async Task<IReadOnlyList<CollectionSearchSlot>> SearchSlotsAsync(DetectedSave save, string query, CancellationToken cancellation)
+    {
+        var key = (save.DocumentId, save.LastModified);
+        if (_searchSlots.TryGetValue(key, out var known)) return known;
+        try
+        {
+            var bytes = await files.ReadAsync(save.DocumentId, cancellation);
+            var read = await Task.Run(() =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                using var session = engine.OpenSession(bytes, save.EngineHint, save.Format);
+                var slots = session.Snapshot.Slots.Where(slot => slot.Species is > 0)
+                    .Select(slot => new CollectionSearchSlot(slot.Species!.Value, slot.Form, slot.IsShiny, slot.IsEgg, slot.Nickname, slot.Box, slot.Slot))
+                    .DistinctBy(slot => (slot.Box, slot.Slot, slot.Species, slot.Form, slot.Shiny, slot.IsEgg)).ToArray();
+                var ivs = new Dictionary<CollectionSearchIvKey, CollectionSearchIv>();
+                foreach (var slot in slots.Where(slot => Matches(query, slot.Species, slot.Nickname)))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var detail = session.ReadEntity(slot.Box, slot.Slot);
+                        if (!detail.IsEmpty && detail.Species == slot.Species && detail.IVs.Count == 6)
+                            ivs[new(save.DocumentId, save.LastModified, slot.Box, slot.Slot)] =
+                                new([.. detail.IVs], session.Generation <= 2 ? 90 : 186);
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        AppLog.Warn("saves", $"Reading IVs from {save.FileName}, box {slot.Box}, slot {slot.Slot} failed: {error.GetType().Name}: {error.Message}");
+                    }
+                }
+                return (Slots: slots, IVs: ivs);
+            }, cancellation);
+            _searchSlots[key] = read.Slots;
+            foreach (var (ivKey, facts) in read.IVs) _searchIVs[ivKey] = facts;
+            return read.Slots;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            AppLog.Warn("saves", $"Reading {save.FileName} for collection search failed: {error.GetType().Name}: {error.Message}");
+            _searchSlots[key] = [];
+            return [];
+        }
+    }
+
+    private async Task<IReadOnlyDictionary<(int Box, int Slot), CollectionSearchIv>> SearchIVsAsync(
+        DetectedSave save, IReadOnlyList<CollectionSearchSlot> matching, CancellationToken cancellation)
+    {
+        var result = new Dictionary<(int Box, int Slot), CollectionSearchIv>();
+        var missing = new List<CollectionSearchSlot>();
+        foreach (var slot in matching)
+        {
+            var key = new CollectionSearchIvKey(save.DocumentId, save.LastModified, slot.Box, slot.Slot);
+            if (_searchIVs.TryGetValue(key, out var facts)) result[(slot.Box, slot.Slot)] = facts;
+            else missing.Add(slot);
+        }
+        if (missing.Count > 0)
+        {
+            try
+            {
+                var bytes = await files.ReadAsync(save.DocumentId, cancellation);
+                var loaded = await Task.Run(() =>
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    using var session = engine.OpenSession(bytes, save.EngineHint, save.Format);
+                    var facts = new Dictionary<(int Box, int Slot), CollectionSearchIv>();
+                    foreach (var slot in missing.DistinctBy(slot => (slot.Box, slot.Slot)))
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        try
+                        {
+                            var detail = session.ReadEntity(slot.Box, slot.Slot);
+                            if (!detail.IsEmpty && detail.Species == slot.Species && detail.IVs.Count == 6)
+                                facts[(slot.Box, slot.Slot)] = new([.. detail.IVs], session.Generation <= 2 ? 90 : 186);
+                        }
+                        catch (Exception error) when (error is not OutOfMemoryException)
+                        {
+                            AppLog.Warn("saves", $"Reading IVs from {save.FileName}, box {slot.Box}, slot {slot.Slot} failed: {error.GetType().Name}: {error.Message}");
+                        }
+                    }
+                    return facts;
+                }, cancellation);
+                foreach (var (coordinate, facts) in loaded)
+                    _searchIVs[new(save.DocumentId, save.LastModified, coordinate.Box, coordinate.Slot)] = facts;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                AppLog.Warn("saves", $"Reading IV details from {save.FileName} failed: {error.GetType().Name}: {error.Message}");
+            }
+        }
+
+        foreach (var slot in matching)
+            if (_searchIVs.TryGetValue(new(save.DocumentId, save.LastModified, slot.Box, slot.Slot), out var facts))
+                result[(slot.Box, slot.Slot)] = facts;
+        return result;
+    }
+
+    private async Task<CollectionSearchIv?> SearchBankIvsAsync(IBankService bank, BankEntry entry, CancellationToken cancellation)
+    {
+        try
+        {
+            return await Task.Run<CollectionSearchIv?>(() =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var bytes = bank.GetData(entry.Id);
+                using var session = engine.OpenEntitySession(bytes, entry.Info.SourceName, entry.Info.Format);
+                if (session is null) return null;
+                var detail = session.ReadEntity(0, 0);
+                return detail.IsEmpty || detail.IVs.Count != 6 ? null
+                    : new CollectionSearchIv([.. detail.IVs], session.Generation <= 2 ? 90 : 186);
+            }, cancellation);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            AppLog.Warn("saves", $"Reading Bank IVs for {entry.Id} failed: {error.GetType().Name}: {error.Message}");
+            return null;
+        }
+    }
+
+    private bool Matches(string query, int species, string? nickname)
+    {
+        var numeric = query.StartsWith('#') ? query[1..] : query;
+        if (int.TryParse(numeric, out var id) && id == species) return true;
+        return SpeciesName(species).Contains(query, StringComparison.OrdinalIgnoreCase)
+            || (nickname?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false);
+    }
+
+    private static string NamedAs(string? nickname, string speciesName) =>
+        string.IsNullOrWhiteSpace(nickname) || string.Equals(nickname, speciesName, StringComparison.OrdinalIgnoreCase)
+            ? speciesName : $"{nickname} ({speciesName})";
 
     /// <summary>
     /// What the save holds, read from the file without connecting to it: trainer, party,

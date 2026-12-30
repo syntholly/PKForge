@@ -1,3 +1,4 @@
+using PKForge.App.Services;
 using SkiaSharp;
 
 namespace PKForge.App.Views;
@@ -12,8 +13,6 @@ namespace PKForge.App.Views;
 /// </summary>
 internal static class HowToGetPaint
 {
-    private static readonly Dictionary<string, SKImage?> Kinds = new(StringComparer.Ordinal);
-
     /// <summary>The kind as the player says it.</summary>
     public static string KindTitle(string kind) => kind switch
     {
@@ -42,20 +41,7 @@ internal static class HowToGetPaint
             "Event" => "event",
             _ => "special",
         };
-        lock (Kinds)
-        {
-            if (Kinds.TryGetValue(name, out var known)) return known;
-        }
-        SKImage? image = null;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/kinds/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException) { }
-        lock (Kinds) Kinds[name] = image;
-        return image;
+        return PackageAssetCache.Image($"ui/kinds/{name}.png");
     }
 
     // ── The list ───────────────────────────────────────────────────────────

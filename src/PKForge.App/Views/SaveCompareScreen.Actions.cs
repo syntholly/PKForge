@@ -1,3 +1,4 @@
+using System.Globalization;
 using PKForge.App.Services;
 using PKForge.App.ViewModels;
 using PKForge.Domain;
@@ -53,6 +54,7 @@ internal sealed partial class SaveCompareScreen
             if (other.Read is { } target) rows.Add(BringRow(mon, target, other.Name));
             if (Across(mon) is { } with) rows.Add(new("Compare", "range", () => Run(CompareAsync), $"With {NameOf(with)} in {other.Name}", With: with.Slot.Look));
         }
+        rows.Add(new("Progress", "records", () => Run(ProgressAsync), "Playtime, Pokédex, badges and event records", OfFile: true));
         rows.Add(new("Open", "game", () => Leave(new SaveCompareAnswer(_pair[_focus].Row, _wrote)), OfFile: true));
         rows.Add(new("Snapshot", "kept", () => Run(SnapshotAsync), OfFile: true));
         if (_restorePoints is not null) rows.Add(new("Restore points", "history", () => Run(RestorePointsAsync), OfFile: true));
@@ -68,7 +70,8 @@ internal sealed partial class SaveCompareScreen
         if (HardcoreMode.Blocks(SaveAction.Duplicate, out var status)) return No(status.TrimEnd('.'));
         if (_saves.WhyReadOnly(target) is { } refused) return No($"{name} is read-only", refused);
         if (!SlotPlanning.FreeSlotsFrom(target.Snapshot.Slots, null).Any()) return No($"No free slot in {name}");
-        var known = _pair.Met?.InBoth.Any(two => ReferenceEquals(_focus == 0 ? two.First : two.Second, mon)) == true;
+        var known = mon.Identity is not null
+            && _pair.Met?.InBoth.Any(two => ReferenceEquals(_focus == 0 ? two.First : two.Second, mon)) == true;
         return new(bring, icon, () => Run(BringAsync),
             known ? $"{name} already has it" : Partner(_pair, _focus, mon) is not null ? $"{name} will have both" : $"A copy goes to {name}");
     }
@@ -119,6 +122,171 @@ internal sealed partial class SaveCompareScreen
             Icon: i => rim[i].Slot is var slot ? new SlotIcon(slot.Species ?? 0, slot.Form, slot.IsShiny, slot.HasItem, slot.Traits) : null));
     }
 
+    private sealed record GameEventProgress(EventCatalog? Catalog, string? Unsupported, MysteryGiftInbox Gifts);
+
+    /// <summary>Loads event details only when asked; opening a comparison never scans event tables on its own.</summary>
+    private async Task ProgressAsync()
+    {
+        var pair = _pair;
+        if (pair.Shape == Shape.Reading || pair[0].Read is null || pair[1].Read is null) return;
+        var wait = LoadingOverlay.Show(Host, "Reading game progress…", "Both save files are read only.");
+        GameEventProgress? first;
+        GameEventProgress? second;
+        try
+        {
+            var firstTask = EventProgressAsync(pair[0]);
+            first = await UntilCanceled(firstTask, wait.Cancellation.Token);
+            if (first is null) return;
+            var secondTask = EventProgressAsync(pair[1]);
+            second = await UntilCanceled(secondTask, wait.Cancellation.Token);
+            if (second is null) return;
+        }
+        finally { wait.Close(); }
+
+        if (Closed) return;
+        await PadMenu.ShowAsync(Host, "Game progress", ProgressText(pair, first, second), "OK");
+    }
+
+    private static async Task<GameEventProgress?> UntilCanceled(Task<GameEventProgress> work, CancellationToken cancellation)
+    {
+        var canceled = Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+        if (await Task.WhenAny(work, canceled) != work) return null;
+        return await work;
+    }
+
+    private static async Task<GameEventProgress> EventProgressAsync(Rider rider)
+    {
+        if (rider.Read is not { } read) return new(null, "The save could not be read.", new(false, []));
+        try { return await read.AskAsync(ReadEventProgress); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return new(null, ErrorText.Plain(error), new(false, []));
+        }
+    }
+
+    private static GameEventProgress ReadEventProgress(ISaveEngineSession session)
+    {
+        EventCatalog? catalog = null;
+        string? unsupported;
+        try
+        {
+            unsupported = EventFlagService.UnsupportedReason(session);
+            if (unsupported is null) catalog = EventFlagService.Load(session);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            unsupported = ErrorText.Plain(error);
+        }
+
+        MysteryGiftInbox gifts;
+        try { gifts = session.GetMysteryGiftInbox(); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            gifts = new MysteryGiftInbox(false, []);
+        }
+        return new GameEventProgress(catalog, unsupported, gifts);
+    }
+
+    private static string ProgressText(Pair pair, GameEventProgress firstEvents, GameEventProgress secondEvents)
+    {
+        var lines = new List<string>(16);
+        AddSide(pair[0], firstEvents);
+        lines.Add("");
+        AddSide(pair[1], secondEvents);
+        if (pair.SameTitle)
+        {
+            lines.Add("");
+            AddEventDifferences(pair[0], firstEvents, pair[1], secondEvents, lines);
+            AddGiftDifferences(pair[0], firstEvents.Gifts, pair[1], secondEvents.Gifts, lines);
+        }
+        return string.Join("\n", lines);
+
+        void AddSide(Rider rider, GameEventProgress events)
+        {
+            var insight = rider.Read!.Facts.Insight;
+            var game = rider.Save.Identity?.GameLabel ?? rider.Save.GameLabel;
+            lines.Add($"{rider.Name} · {game}");
+            lines.Add($"Playtime: {TimeOf(MinutesOf(rider))}");
+            var badges = insight.Badges is { Total: > 0 } earned ? $"Badges: {earned.Earned}/{earned.Total}" : "Badges: not recorded";
+            var dex = insight.DexTotal > 0 ? $"Pokédex: {insight.DexCaught}/{insight.DexTotal}" : "Pokédex: not recorded";
+            lines.Add($"{badges} · {dex} · Money: {insight.Money.ToString("N0", CultureInfo.InvariantCulture)}");
+            lines.Add(EventLine(events));
+            lines.Add(GiftLine(events.Gifts));
+        }
+    }
+
+    private static string TimeOf(int? minutes) => minutes is not { } value
+        ? "not recorded" : $"{value / 60}h {value % 60:00}m";
+
+    private static string EventLine(GameEventProgress progress)
+    {
+        if (progress.Catalog is not { } catalog) return $"Named events: unavailable · {progress.Unsupported ?? "no event data"}";
+        var active = catalog.Flags.Concat(catalog.Work).Where(entry => entry.Labeled && entry.Value != 0).ToList();
+        var categories = active.GroupBy(entry => entry.Category).OrderByDescending(group => group.Count())
+            .Take(3).Select(group => $"{group.Key} {group.Count()}").ToList();
+        return categories.Count == 0 ? $"Named event flags/values on: {active.Count}" : $"Named event flags/values on: {active.Count} · {string.Join(", ", categories)}";
+    }
+
+    private static string GiftLine(MysteryGiftInbox gifts)
+    {
+        if (!gifts.Supported) return "Mystery Gift records: unavailable";
+        var received = gifts.Cards.Count(card => card.IsReceivedRecord || card.GiftUsed);
+        var waiting = gifts.Cards.Count - received;
+        return $"Mystery Gifts: {received} received/collected · {waiting} waiting";
+    }
+
+    private static void AddEventDifferences(Rider first, GameEventProgress a, Rider second, GameEventProgress b, List<string> lines)
+    {
+        if (a.Catalog is not { } left || b.Catalog is not { } right)
+        {
+            lines.Add("Named event flags cannot be compared for both saves.");
+            return;
+        }
+        var leftOn = ActiveNamed(left);
+        var rightOn = ActiveNamed(right);
+        var onlyLeft = leftOn.Keys.Except(rightOn.Keys).Select(key => leftOn[key]).ToList();
+        var onlyRight = rightOn.Keys.Except(leftOn.Keys).Select(key => rightOn[key]).ToList();
+        var changed = leftOn.Keys.Intersect(rightOn.Keys).Where(key => leftOn[key].Value != rightOn[key].Value)
+            .Select(key => (Before: leftOn[key], After: rightOn[key])).ToList();
+        lines.Add("Event flag differences");
+        lines.Add($"Only in {first.Name}: {DescribeEvents(onlyLeft)}");
+        lines.Add($"Only in {second.Name}: {DescribeEvents(onlyRight)}");
+        if (changed.Count > 0)
+            lines.Add($"Different values: {string.Join(", ", changed.Take(3).Select(pair =>
+                $"{pair.Before.Label} {EventValue(pair.Before)} → {EventValue(pair.After)}"))}{(changed.Count > 3 ? ", …" : "")} ({changed.Count})");
+        else lines.Add("Shared named event values match.");
+    }
+
+    private static Dictionary<string, EventEntry> ActiveNamed(EventCatalog catalog) =>
+        catalog.Flags.Concat(catalog.Work).Where(entry => entry.Labeled && entry.Value != 0)
+            .GroupBy(entry => $"{entry.Kind}:{entry.Bank}:{entry.Id}", StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+
+    private static string DescribeEvents(IReadOnlyList<EventEntry> entries) => entries.Count == 0 ? "none"
+        : $"{string.Join(", ", entries.Take(3).Select(entry => entry.Label))}{(entries.Count > 3 ? ", …" : "")} ({entries.Count})";
+
+    private static string EventValue(EventEntry entry) => entry.ValueName ?? entry.Value.ToString(CultureInfo.InvariantCulture);
+
+    private static void AddGiftDifferences(Rider first, MysteryGiftInbox a, Rider second, MysteryGiftInbox b, List<string> lines)
+    {
+        if (!a.Supported || !b.Supported) return;
+        static string Key(MysteryGiftCard card) => $"{card.CardId}:{card.Title}";
+        static bool Received(MysteryGiftCard card) => card.IsReceivedRecord || card.GiftUsed;
+        var left = a.Cards.GroupBy(Key, StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+        var right = b.Cards.GroupBy(Key, StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+        var keys = left.Keys.Union(right.Keys, StringComparer.Ordinal);
+        var different = keys.Where(key => !left.TryGetValue(key, out var one) || !right.TryGetValue(key, out var two)
+            || Received(one) != Received(two)).ToList();
+        lines.Add($"Different Mystery Gift records: {different.Count}");
+        foreach (var key in different.Take(3))
+        {
+            var title = left.GetValueOrDefault(key)?.Title ?? right.GetValueOrDefault(key)?.Title ?? "Gift";
+            var one = left.TryGetValue(key, out var leftCard) ? Received(leftCard) ? "received" : "waiting" : "absent";
+            var two = right.TryGetValue(key, out var rightCard) ? Received(rightCard) ? "received" : "waiting" : "absent";
+            lines.Add($"{title}: {first.Name} {one}, {second.Name} {two}");
+        }
+    }
+
     private async Task CompareAsync()
     {
         var (mine, other) = (_pair[_focus], _pair[1 - _focus]);
@@ -132,7 +300,8 @@ internal sealed partial class SaveCompareScreen
     }
 
     private static async Task<CompareEntry?> EntryAsync(IMonSummaryService summaries, Rider rider, RosterMon mon) => rider.Read is not { } read ? null
-        : await read.AskAsync(session => CompareReader.FromSlotAsync(session, summaries, read.Save.DocumentId, rider.Name, mon.Slot.Box, mon.Slot.Slot, judge: true).GetAwaiter().GetResult());
+        : await read.AskAsync<CompareEntry?>(session => CompareReader.FromSlotAsync(session, summaries, read.Save.DocumentId, rider.Name,
+            mon.Slot.Box, mon.Slot.Slot, judge: true));
 
     /// <summary>Two Pokémon of two files that aren't open: they are looked at, and nothing is done with them from there.</summary>
     private sealed class Beside(Grid host, ISpriteService sprites, Action<string> say) : ICompareHost

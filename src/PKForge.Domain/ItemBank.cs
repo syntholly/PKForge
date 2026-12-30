@@ -31,6 +31,14 @@ public static class ItemBankKeys
     public static string? MachineFamily(string key) =>
         IsMachineKey(key) && key.LastIndexOf('@') is >= 0 and var at ? key[(at + 1)..] : null;
 
+    /// <summary>The normalized machine number in a bank key (for example "tm26").</summary>
+    public static string? MachineName(string key)
+    {
+        if (!IsMachineKey(key)) return null;
+        var at = key.IndexOf('@');
+        return at > MachinePrefix.Length ? key[MachinePrefix.Length..at] : null;
+    }
+
     /// <summary>"TM01", "TR42", "HM 05", "TM100": a machine, whose meaning depends on the game.</summary>
     public static bool IsMachineName(string name)
     {

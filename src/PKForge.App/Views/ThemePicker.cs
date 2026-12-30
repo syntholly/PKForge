@@ -110,6 +110,8 @@ public sealed class ThemePicker : IPadPagingHandler
 
     private void Close(ColorTheme? chosen)
     {
+        _touchScroll.Suspend();
+        _pacer.Pause();
         _router?.Remove(this);
         _host.Remove(_overlay);
         _result.TrySetResult(chosen);

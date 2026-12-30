@@ -266,11 +266,13 @@ internal sealed partial class SendScreen : DialScreen<SendAnswer>
     private async Task HeroAsync()
     {
         if (_r.Save is not { } save || GameArt.GetHero(save) is not { } path) return;
-        var hero = await Task.Run(() =>
+        SKImage? hero = null;
+        try
         {
-            try { return SKImage.FromEncodedData(path); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
-        });
+            var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+            hero = await AssetDecodeGate.RunAsync<SKImage?>(() => SKImage.FromEncodedData(bytes)).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
         if (Closed) { hero?.Dispose(); return; }
         _hero = hero;
         Arrived();

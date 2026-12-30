@@ -40,7 +40,8 @@ internal sealed partial class SaveCompareScreen
         if (Deeds.More)
         {
             var shelf = rows.Find(row => row.Icon is "hide" or "show")!;
-            return [Of("Restore points", "art_reset", "art_reset"), new(shelf.Name, shelf.Icon == "hide" ? "px_hide" : "px_show", () => Grant(shelf.Name)), Deeds.Rest(true)];
+            return [Of("Progress", "art_records", "art_records"), Of("Restore points", "art_reset", "art_reset"),
+                new(shelf.Name, shelf.Icon == "hide" ? "px_hide" : "px_show", () => Grant(shelf.Name)), Deeds.Rest(true)];
         }
         var look = _pair.Shape != Shape.One && _pair[_focus].Mon is not null;
         return [new("Summary", "art_info", look ? () => Run(LookAsync) : null), Of("Compare", "px_range", "px_range"), Of("Bring it over", "px_send", "px_send"),
@@ -113,7 +114,7 @@ internal sealed partial class SaveCompareScreen
             d.Text(played, x + room, 54, t.Best, align: SKTextAlign.Right, shade: t.Shade);
             d.Text(ChipArt.Fit(string.Join(", ", when), room - ChipArt.Measure(played) - 8), x, 54, t.Value, shade: t.Shade);
             // The one that is ahead stands out.
-            foreach (var (label, value, ahead) in Facts(rider, _pair[1 - side]))
+            foreach (var (label, value, ahead) in Facts(rider, _pair[1 - side], _pair.SameTitle))
             {
                 if (x + ChipArt.Measure(label) + ChipArt.Measure(value) + 5 > left + p.E(61) + 12 + room) break;
                 d.Text(label, x, 70, TouchArt.Soft, shade: t.Shade);
@@ -161,6 +162,7 @@ internal sealed partial class SaveCompareScreen
         {
             Shape.Reading => _here ? "Reading the save…" : "",
             Shape.Linked => both == 0 ? "The same adventure" : $"The same adventure, {both} in both",
+            Shape.Apart when _pair.Met is not null && !_pair.SameTitle => both == 0 ? "Different games" : $"Different games · {both} Pokémon in both",
             Shape.Apart when _pair.Met is not null => both == 0 ? "Two adventures" : $"Two adventures, {both} in both",
             Shape.One => _pair.Same ? "The same save" : "The same Pokémon",
             _ => "",

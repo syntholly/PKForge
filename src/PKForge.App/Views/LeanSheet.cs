@@ -230,13 +230,13 @@ internal readonly struct LeanSheet(TouchArt art)
         {
             try
             {
-                using var bitmap = SKBitmap.Decode(PksmIcons.GetPng(name, PksmIcons.Native));
-                using var whole = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-                var bounds = bitmap is null ? default : StoragePaint.OpaqueBounds(bitmap, new SKRectI(0, 0, bitmap.Width, bitmap.Height));
-                image = whole is null ? null : Kit.SubsetOf(whole, bounds.IsEmpty ? new SKRectI(0, 0, whole.Width, whole.Height) : bounds);
+                if (PksmIcons.Bitmap(name, PksmIcons.Native) is not { } bitmap) return;
+                using var whole = SKImage.FromBitmap(bitmap);
+                var bounds = StoragePaint.OpaqueBounds(bitmap, new SKRectI(0, 0, bitmap.Width, bitmap.Height));
+                image = Kit.SubsetOf(whole, bounds.IsEmpty ? new SKRectI(0, 0, whole.Width, whole.Height) : bounds);
             }
             catch (Exception error) when (error is IOException or ArgumentException) { image = null; }
-            Own[name] = image;
+            if (image is not null) Own[name] = image;
         }
         if (image is null) return;
         // By whole steps of its own pixels when it is small, smoothed when it is a large drawing.

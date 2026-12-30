@@ -31,12 +31,8 @@ internal static class CryButton
     {
         var name = playing ? "cry_waves" : "cry";
         if (Icons.TryGetValue(name, out var image)) return image;
-        try
-        {
-            using var bitmap = SKBitmap.Decode(PksmIcons.GetPng(name, PksmIcons.White));
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException or ArgumentException) { image = null; }
+        if (PksmIcons.Bitmap(name, PksmIcons.White) is not { } bitmap) return null;
+        image = Services.SpriteImages.Of(bitmap);
         Icons[name] = image;
         return image;
     }

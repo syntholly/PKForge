@@ -778,7 +778,7 @@ public sealed partial class LivingDexAutopilotPage : IPadHandler
         return string.Join(" ", lines);
     }
 
-    /// <summary>Where to catch it, from the offline encounter data, in the player's own games first.</summary>
+    /// <summary>A concrete encounter route, preferring a game already linked to the shelf.</summary>
     private void WarmGuideHint(LivingDexStep step)
     {
         var key = (step.Species, step.Form);
@@ -790,17 +790,34 @@ public sealed partial class LivingDexAutopilotPage : IPadHandler
             string hint;
             try
             {
-                var games = _encounters.Describe(step.Species, step.Form).Where(g => g.Obtainable).Select(g => LivingDexAutopilot.CartridgeName(g.GameName)).Distinct().ToList();
+                var games = _encounters.Describe(step.Species, step.Form).Where(g => g.Obtainable && g.Cards.Count > 0).ToList();
                 // Whole names only: "Red" is not "FireRed", "Gold" is not "HeartGold".
-                var mine = games.Where(g => g.Split(['/', ',', '&'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-                    .Any(part => owned.Contains(part))).ToList();
-                hint = mine.Count > 0 ? $"Catch it in {string.Join(", ", mine.Take(4))}."
-                    : games.Count > 0 ? $"Not in your games. You can find it in {string.Join(", ", games.Take(3))}{(games.Count > 3 ? "…" : "")}."
-                    : "It isn't found in the wild or as a gift, so look for an event or a trade.";
+                bool IsLinked(GameEncounterListing game) => LivingDexAutopilot.CartridgeName(game.GameName)
+                    .Split(['/', ',', '&'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                    .Any(part => owned.Contains(part));
+                var linked = games.Where(IsLinked).ToList();
+                var source = linked.Count > 0 ? linked : games;
+                var route = source
+                    .SelectMany(game => game.Cards.Select(card => (Game: game, Card: card)))
+                    .OrderBy(pair => RouteRank(pair.Card.Kind))
+                    .ThenBy(pair => pair.Card.LevelMin)
+                    .ThenBy(pair => pair.Card.Location, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (route.Game is null)
+                    hint = "No mainline encounter is listed; check the event gallery or a trade route.";
+                else
+                {
+                    var card = route.Card;
+                    var method = card.Kind;
+                    var place = string.IsNullOrWhiteSpace(card.Location) ? method : $"{method} at {card.Location}";
+                    var level = card.LevelMin > 0 ? $" · Lv. {card.LevelMin}{(card.LevelMax > card.LevelMin ? $"–{card.LevelMax}" : "")}" : "";
+                    var prefix = linked.Count > 0 ? "Your linked game" : "Recommended route";
+                    hint = $"{prefix}: {LivingDexAutopilot.CartridgeName(route.Game.GameName)} · {place}{level}.";
+                }
             }
             catch (Exception)
             {
-                hint = "";
+                hint = "Encounter routes couldn't be loaded; open How to Get for details.";
             }
             MainThread.BeginInvokeOnMainThread(() =>
             {
@@ -809,6 +826,12 @@ public sealed partial class LivingDexAutopilotPage : IPadHandler
                 Refresh();
             });
         });
+
+        static int RouteRank(string kind) => kind.Contains("wild", StringComparison.OrdinalIgnoreCase) ? 0
+            : kind.Contains("static", StringComparison.OrdinalIgnoreCase) ? 1
+            : kind.Contains("egg", StringComparison.OrdinalIgnoreCase) ? 2
+            : kind.Contains("gift", StringComparison.OrdinalIgnoreCase) ? 3
+            : kind.Contains("trade", StringComparison.OrdinalIgnoreCase) ? 4 : 5;
     }
 
     private Task ToggleShiny()

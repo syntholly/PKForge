@@ -1256,13 +1256,19 @@ internal static class ChipItems
             (SKImage, SKRectI)? made = null;
             try
             {
-                if ((await ItemArt.GetAsync(item).ConfigureAwait(false) ?? (placeholder ? ItemArt.PlaceholderPath() : null)) is { } path && SKBitmap.Decode(path) is { } read)
+                if ((await ItemArt.GetAsync(item).ConfigureAwait(false) ?? (placeholder ? ItemArt.PlaceholderPath() : null)) is { } path)
                 {
-                    var bitmap = GiftArt.Small(read);
-                    made = (SKImage.FromBitmap(bitmap), ChipArt.Bounds(bitmap));
+                    var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+                    made = await AssetDecodeGate.RunAsync<(SKImage Image, SKRectI Drawn)?>(() =>
+                    {
+                        using var read = SKBitmap.Decode(bytes);
+                        if (read is null) return ((SKImage Image, SKRectI Drawn)?)null;
+                        var bitmap = GiftArt.Small(read);
+                        return (SKImage.FromBitmap(bitmap), ChipArt.Bounds(bitmap));
+                    }).ConfigureAwait(false);
                 }
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or HttpRequestException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or HttpRequestException or ArgumentException) { }
             List<Action>? told;
             lock (Loading) { Made[item] = made; Loading.Remove(item, out told); }
             if (made is not null && told is not null) MainThread.BeginInvokeOnMainThread(() => { foreach (var each in told) each(); });

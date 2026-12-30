@@ -565,6 +565,7 @@ public sealed partial class PokeparkPage
 
     private void PaintPark(SKCanvas canvas, int width, int height)
     {
+        PerfTrace.Since("park.open", "park.firstpaint");
         var asked = System.Diagnostics.Stopwatch.GetTimestamp();
         lock (_renderGate)
         {

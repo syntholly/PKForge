@@ -53,7 +53,7 @@ internal sealed class PortalOverlay
     public static void Warm(Grid host)
     {
         if (!MotionSetting.Decorative) return;
-        _art ??= Task.Run(LoadArt);
+        _art ??= Task.Run<(SKImage Pad, SKImage Star)?>(LoadArtAsync);
         if (host.Handler is not null) Surfaces.GetValue(host, Attach);
     }
 
@@ -83,7 +83,7 @@ internal sealed class PortalOverlay
 
     private static async Task StartAsync(Grid host, SKCanvasView source, List<(PortalMon Mon, int? Cell)> shots, int liftedCell, PortalGrid? grid)
     {
-        _art ??= Task.Run(LoadArt);
+        _art ??= Task.Run<(SKImage Pad, SKImage Star)?>(LoadArtAsync);
         // The grid already shows the slots empty: a portal that could only start later would bring
         // the Pokémon back on screen after it had gone. Without its art ready now, none plays (the
         // art is there for the next one).
@@ -98,25 +98,44 @@ internal sealed class PortalOverlay
         _current = new PortalOverlay(host, source, shots, liftedCell, grid, loaded.Pad, loaded.Star);
     }
 
-    private static (SKImage Pad, SKImage Star)? LoadArt()
+    private static async Task<(SKImage Pad, SKImage Star)?> LoadArtAsync()
     {
+        SKImage? pad = null;
+        SKImage? star = null;
         try
         {
-            static SKImage Load(string name)
+            static async Task<SKImage> Load(string name)
             {
-                using var stream = FileSystem.OpenAppPackageFileAsync($"ui/portal/{name}").GetAwaiter().GetResult();
-                using var bitmap = SKBitmap.Decode(stream) ?? throw new InvalidDataException(name);
-                return SKImage.FromBitmap(bitmap);
+                await using var stream = await FileSystem.OpenAppPackageFileAsync($"ui/portal/{name}").ConfigureAwait(false);
+                using var bytes = new MemoryStream();
+                await stream.CopyToAsync(bytes).ConfigureAwait(false);
+                var png = bytes.ToArray();
+                return await AssetDecodeGate.RunAsync(() =>
+                {
+                    using var bitmap = SKBitmap.Decode(png) ?? throw new InvalidDataException(name);
+                    return SKImage.FromBitmap(bitmap);
+                }).ConfigureAwait(false);
             }
-            var pad = Load("pad.png");
-            var star = Load("star.png");
+
+            pad = await Load("pad.png").ConfigureAwait(false);
+            star = await Load("star.png").ConfigureAwait(false);
             if (pad.Width == PortalPaint.PadWidth * PortalPaint.PadFrames && pad.Height == PortalPaint.PadHeight * 2 && star.Width == PortalPaint.StarSize * PortalPaint.StarFrames)
-                return (pad, star);
+            {
+                var ready = (Pad: pad!, Star: star!);
+                pad = null;
+                star = null;
+                return ready;
+            }
             AppLog.Warn("portal", "The portal PNGs do not match PortalPaint's frame sizes; transfers play without it.");
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             AppLog.Warn("portal", $"The portal art could not be read: {error.Message}");
+        }
+        finally
+        {
+            pad?.Dispose();
+            star?.Dispose();
         }
         return null;
     }

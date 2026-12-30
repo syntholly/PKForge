@@ -31,6 +31,7 @@ public sealed partial class PokeparkPage : ContentPage, IPadHandler, IPadStickHa
     private readonly Grid _host;
     private readonly VsyncLoop _timer;
     private float _sinceFrame;
+    private float _sinceHudStep;
     private readonly Stopwatch _clock = new();
     private readonly SemaphoreSlim _widgetPublishGate = new(1, 1);
     private readonly object _renderGate = new();
@@ -96,6 +97,12 @@ public sealed partial class PokeparkPage : ContentPage, IPadHandler, IPadStickHa
                 // The park is in front: tonight's time, and the real sky it shows (never a picked one).
                 AchievementService.Current?.ParkTick(ParkRealWeather.RealSkyShown(_scene.WeatherOverride, _scene.RealWeather, DateTimeOffset.Now));
             }
+            var fullRate = FullRate();
+            var moving = fullRate || HudMoves || !_asleep && _clock.ElapsedMilliseconds - _lastInput < 8000;
+            var hudPeriod = ParkScreensaver.FrameStride(_asleep, moving, (int)MotionSetting.Level) * 1000f / 60f;
+            _sinceHudStep += elapsed;
+            var stepHud = _sinceHudStep >= hudPeriod - 2f;
+            if (stepHud) _sinceHudStep = Math.Clamp(_sinceHudStep - hudPeriod, 0f, hudPeriod / 2);
             // Both screens paint under this lock on their own threads. The step does not wait for them, but it is
             // never put off more than twice in a row: the glides count at most 50 ms a step.
             if (Monitor.TryEnter(_renderGate, _gateMisses < 2 ? 0 : Timeout.Infinite))
@@ -105,7 +112,7 @@ public sealed partial class PokeparkPage : ContentPage, IPadHandler, IPadStickHa
                 {
                     if (_pollDue) { _pollDue = false; PollHighlights(); }
                     CheckLongPress(_clock.ElapsedMilliseconds);
-                    StepHud();
+                    if (stepHud) StepHud();
                 }
                 finally { Monitor.Exit(_renderGate); }
             }
@@ -114,7 +121,7 @@ public sealed partial class PokeparkPage : ContentPage, IPadHandler, IPadStickHa
             // 60 frames a second while the camera moves or someone is playing, 30 otherwise: the PMD
             // animations and the park's life look the same at 30, and it halves the drawing. As a
             // screensaver, slower still (and slowest with reduced motion), to spare the battery.
-            var moving = FullRate() || HudMoves || !_asleep && _clock.ElapsedMilliseconds - _lastInput < 8000;
+            moving = moving || _scene.Viewport.IsMoving || HudMoves || !_asleep && _clock.ElapsedMilliseconds - _lastInput < 8000;
             // A frame every stride sixtieths of a second, on a refresh: 60, 30 or fewer a second
             // whatever the screen's own rate, and never more often when refreshes come late.
             _sinceFrame += elapsed;
@@ -523,7 +530,9 @@ public sealed partial class PokeparkPage : ContentPage, IPadHandler, IPadStickHa
                 // Let the navigation animation and first frame complete before doing
                 // optional first-use population work.
                 await Task.Delay(350).ConfigureAwait(true);
+                var initializeWatch = Stopwatch.StartNew();
                 await Task.Run(_park.EnsureInitialized).ConfigureAwait(true);
+                PerfTrace.Log("park.initialize", initializeWatch);
                 if (!_active) return;
                 Reload();
             }

@@ -67,6 +67,89 @@ public sealed record PickerHits(
     float ListHeight,
     float MaxOffset);
 
+/// <summary>Reusable hit geometry for a picker that is repainted while scrolling or animating.</summary>
+internal sealed class PickerCardScratch
+{
+    private const int MaximumTextLayouts = 256;
+    private readonly record struct TextKey(string Text, int Size, int Width);
+
+    public List<SKRect> Chips { get; } = [];
+    public List<(int Index, SKRect Rect)> Rows { get; } = [];
+    public List<(string Key, SKRect Rect)> Keys { get; } = [];
+    private readonly Dictionary<TextKey, (float Size, string Text)> _labels = [];
+    private readonly Dictionary<TextKey, string[]> _wrapped = [];
+    private readonly Queue<TextKey> _textEviction = [];
+    private readonly Dictionary<(string Text, int Size), float> _widths = [];
+    private readonly Queue<(string Text, int Size)> _widthEviction = [];
+
+    public float Width(string text, float size)
+    {
+        var key = (text, BitConverter.SingleToInt32Bits(size));
+        if (_widths.TryGetValue(key, out var known)) return known;
+        var width = SummaryInk.Width(text, size);
+        if (_widths.Count >= MaximumTextLayouts && _widthEviction.TryDequeue(out var oldest)) _widths.Remove(oldest);
+        _widths[key] = width;
+        _widthEviction.Enqueue(key);
+        return width;
+    }
+
+    public (float Size, string Text) Label(string text, float size, float width)
+    {
+        var key = MakeKey(text, size, width);
+        if (_labels.TryGetValue(key, out var known)) return known;
+        var fittedSize = size;
+        while (fittedSize > 30 && Width(text, fittedSize) > width) fittedSize--;
+        var fittedKey = MakeKey(text, fittedSize, width);
+        var fittedText = _labels.TryGetValue(fittedKey, out var fitted) ? fitted.Text : SummaryInk.Fit(text, fittedSize, width);
+        if (fittedKey != key)
+        {
+            Remember(fittedKey);
+            _labels[fittedKey] = (fittedSize, fittedText);
+        }
+        Remember(key);
+        var layout = (fittedSize, fittedText);
+        _labels[key] = layout;
+        return layout;
+    }
+
+    public string Fit(string text, float size, float width)
+    {
+        var key = MakeKey(text, size, width);
+        if (_labels.TryGetValue(key, out var label)) return label.Text;
+        var fitted = SummaryInk.Fit(text, size, width);
+        Remember(key);
+        _labels[key] = (size, fitted);
+        return fitted;
+    }
+
+    public string[] Wrap(string text, float size, float width)
+    {
+        var key = MakeKey(text, size, width);
+        if (_wrapped.TryGetValue(key, out var known)) return known;
+        var lines = SummaryInk.Wrap(text, size, width);
+        string[] result = lines.Count > 2
+            ? [lines[0], Fit(string.Join(' ', lines.Skip(1)), size, width)]
+            : [.. lines];
+        Remember(key);
+        _wrapped[key] = result;
+        return result;
+    }
+
+    private void Remember(TextKey key)
+    {
+        if (_labels.ContainsKey(key) || _wrapped.ContainsKey(key)) return;
+        if (_textEviction.Count >= MaximumTextLayouts && _textEviction.TryDequeue(out var oldest))
+        {
+            _labels.Remove(oldest);
+            _wrapped.Remove(oldest);
+        }
+        _textEviction.Enqueue(key);
+    }
+
+    private static TextKey MakeKey(string text, float size, float width) =>
+        new(text, BitConverter.SingleToInt32Bits(size), BitConverter.SingleToInt32Bits(width));
+}
+
 /// <summary>
 /// The searchable picker for big lists (held items, moves, abilities, natures, balls, community
 /// boxes…), in the pop-ups' language: one card with its title on a plate over the top-left edge,
@@ -83,8 +166,16 @@ internal static class PickerCard
 
     public static float RowHeight(bool detailRows) => detailRows ? 118 : 96;
 
-    public static PickerHits Paint(SKCanvas c, SKImageInfo info, PickerScene scene)
+    public static PickerHits Paint(SKCanvas c, SKImageInfo info, PickerScene scene, PickerCardScratch? scratch = null)
     {
+        scratch ??= new PickerCardScratch();
+        var chipRects = scratch.Chips;
+        var rows = scratch.Rows;
+        var keyRects = scratch.Keys;
+        chipRects.Clear();
+        rows.Clear();
+        keyRects.Clear();
+
         var unit = info.Width / UiScale.DesignWidth;
         var height = info.Height / unit;
         c.Save();
@@ -104,7 +195,6 @@ internal static class PickerCard
         MenuPaint.Shadowed(c, title, plate.Left + 34, SummaryInk.Center(plate.MidY, TitleSize), TitleSize, Pksm.Ink);
 
         // The toggles, as tabs on the top edge, ending at the card's right.
-        var chipRects = new List<SKRect>();
         var x = card.Right - 30;
         for (var i = scene.Chips.Count - 1; i >= 0; i--)
         {
@@ -136,7 +226,6 @@ internal static class PickerCard
         var listHeight = MathF.Max(rowHeight, list.Height);
         var maxOffset = MathF.Max(0f, scene.Count * rowHeight - listHeight);
         var offset = Math.Clamp(scene.Offset, 0f, maxOffset);
-        var rows = new List<(int, SKRect)>();
         if (scene.Count == 0)
         {
             var empty = scene.Query.Length > 0 ? $"Nothing matches \"{scene.Query}\"." : "Nothing to pick here.";
@@ -156,7 +245,7 @@ internal static class PickerCard
                 var y = list.Top + i * rowHeight - offset;
                 var row = new SKRect(list.Left, y, list.Right, y + rowHeight);
                 rows.Add((i, row));
-                Row(c, row, scene.Line(i), i == scene.Cursor, cap, scene);
+                Row(c, row, scene.Line(i), i == scene.Cursor, cap, scene, scratch);
             }
             c.Restore();
         }
@@ -176,17 +265,20 @@ internal static class PickerCard
         }
 
         // The foot: a line, then the pad's keys, centred as on the screen's own bar.
-        var keys = Legend(c, scene.Keys, card.MidX, card.Bottom - MenuPaint.FootBand / 2);
+        Legend(c, scene.Keys, card.MidX, card.Bottom - MenuPaint.FootBand / 2, keyRects);
 
         c.Restore();
         SKRect Up(SKRect r) => new(r.Left * unit, r.Top * unit, r.Right * unit, r.Bottom * unit);
-        return new PickerHits(unit, Up(SKRect.Union(card, plate)), Up(list), [.. rows.Select(r => (r.Item1, Up(r.Item2)))], Up(search),
-            [.. chipRects.Select(Up)], [.. keys.Select(k => (k.Item1, Up(k.Item2)))], sideRect.IsEmpty ? SKRect.Empty : Up(sideRect),
+        for (var i = 0; i < rows.Count; i++) rows[i] = (rows[i].Index, Up(rows[i].Rect));
+        for (var i = 0; i < chipRects.Count; i++) chipRects[i] = Up(chipRects[i]);
+        for (var i = 0; i < keyRects.Count; i++) keyRects[i] = (keyRects[i].Key, Up(keyRects[i].Rect));
+        return new PickerHits(unit, Up(SKRect.Union(card, plate)), Up(list), rows, Up(search),
+            chipRects, keyRects, sideRect.IsEmpty ? SKRect.Empty : Up(sideRect),
             rowHeight, listHeight, maxOffset);
     }
 
     // A row on its plate: the picture in the cap, the type and category, the name and what it does, the tag on the right.
-    private static void Row(SKCanvas c, SKRect row, PickerLine line, bool selected, float cap, PickerScene scene)
+    private static void Row(SKCanvas c, SKRect row, PickerLine line, bool selected, float cap, PickerScene scene, PickerCardScratch scratch)
     {
         var plate = MenuPaint.Plate(c, row, selected, line.Muted, cap);
         // The empty choice reads "None", with a dash where a picture would be.
@@ -222,7 +314,7 @@ internal static class PickerCard
         var ink = line.Muted && !selected ? Pksm.InkSoft : Pksm.Ink;
         if (line.Marks is { Count: > 0 } marks)
         {
-            Label(c, name, left, plate.MidY - 16, max, ink);
+            Label(c, name, left, plate.MidY - 16, max, ink, scratch);
             var x = left;
             var mid = plate.MidY + 21;
             foreach (var (up, stat) in marks)
@@ -230,25 +322,24 @@ internal static class PickerCard
                 var color = up ? StatUp : StatDown;
                 StatArrow(c, new SKPoint(x + 9, mid), up, color);
                 MenuPaint.Shadowed(c, stat, x + 24, SummaryInk.Center(mid, DetailSize), DetailSize, color);
-                x += 24 + SummaryInk.Width(stat, DetailSize) + 18;
+                x += 24 + scratch.Width(stat, DetailSize) + 18;
             }
             if (line.Detail is { Length: > 0 } after)
-                MenuPaint.Shadowed(c, SummaryInk.Fit(after, DetailSize, right - x), x + 4, SummaryInk.Center(mid, DetailSize), DetailSize,
+                MenuPaint.Shadowed(c, scratch.Fit(after, DetailSize, right - x), x + 4, SummaryInk.Center(mid, DetailSize), DetailSize,
                     selected ? Pksm.Ink : Pksm.InkSoft);
         }
         else if (line.Detail is { Length: > 0 } more)
         {
-            var lines = SummaryInk.Wrap(more, DetailSize, max);
-            if (lines.Count > 2) lines = [lines[0], SummaryInk.Fit(string.Join(' ', lines.Skip(1)), DetailSize, max)];
+            var lines = scratch.Wrap(more, DetailSize, max);
             // Two lines of detail sit closer under the name, so all three fit on the plate.
-            var two = lines.Count > 1;
+            var two = lines.Length > 1;
             var nameMid = two ? plate.MidY - 32 : plate.MidY - 16;
-            Label(c, name, left, nameMid, max, ink);
-            for (var i = 0; i < lines.Count; i++)
+            Label(c, name, left, nameMid, max, ink, scratch);
+            for (var i = 0; i < lines.Length; i++)
                 MenuPaint.Shadowed(c, lines[i], left, SummaryInk.Center(two ? plate.MidY + 3 + i * 27 : plate.MidY + 21, DetailSize), DetailSize,
                     selected ? Pksm.Ink : Pksm.InkSoft);
         }
-        else Label(c, name, left, plate.MidY, max, ink);
+        else Label(c, name, left, plate.MidY, max, ink, scratch);
     }
 
     internal const float TypeWidth = 136, CategoryWidth = 100;
@@ -284,16 +375,15 @@ internal static class PickerCard
     }
 
     /// <summary>A name shrinks a little before it is cut.</summary>
-    private static void Label(SKCanvas c, string text, float x, float mid, float max, SKColor ink)
+    private static void Label(SKCanvas c, string text, float x, float mid, float max, SKColor ink, PickerCardScratch scratch)
     {
         if (SymbolArt.Split(text) is { } sign)
         {
             SymbolArt.Draw(c, sign.Sign, x + 16, mid, 32, ink);
             (x, max, text) = (x + 42, max - 42, sign.Text);
         }
-        var size = NameSize;
-        while (size > 30 && SummaryInk.Width(text, size) > max) size -= 1;
-        MenuPaint.Shadowed(c, SummaryInk.Fit(text, size, max), x, SummaryInk.Center(mid, size), size, ink);
+        var (size, fitted) = scratch.Label(text, NameSize, max);
+        MenuPaint.Shadowed(c, fitted, x, SummaryInk.Center(mid, size), size, ink);
     }
 
     /// <summary>The row's picture in the plate's dark cap, in whole pixels when it grows.</summary>
@@ -403,12 +493,14 @@ internal static class PickerCard
     }
 
     /// <summary>The keys centred at the foot, each with what it does; returns their touch areas. One that goes two ways has two, its first half first.</summary>
-    internal static List<(string, SKRect)> Legend(SKCanvas c, IReadOnlyList<(string Key, string Label)> keys, float centerX, float mid)
+    internal static List<(string Key, SKRect Rect)> Legend(SKCanvas c, IReadOnlyList<(string Key, string Label)> keys,
+        float centerX, float mid, List<(string Key, SKRect Rect)>? hits = null)
     {
         const float key = 48, size = 34, gap = 12, between = 46;
         var total = keys.Sum(k => key + gap + SummaryInk.Width(k.Label, size)) + between * (keys.Count - 1);
         var x = centerX - total / 2;
-        var hits = new List<(string, SKRect)>();
+        hits ??= [];
+        hits.Clear();
         foreach (var (glyph, label) in keys)
         {
             Kit.PaintKey(c, glyph, SKRect.Create(x, mid - key / 2, key, key));

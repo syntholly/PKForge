@@ -338,19 +338,5 @@ internal sealed class PlayStylePage(ISpriteService sprites, Action arrived)
         a.Canvas.DrawImage(image, SKRect.Create(ChipArt.Round(x) - 8, y - 8, 16, 16), ChipArt.Nearest, tint);
     }
 
-    private static readonly Dictionary<string, SKImage?> TabImages = new(StringComparer.Ordinal);
-
-    private static SKImage? TabImage(string name)
-    {
-        if (TabImages.TryGetValue(name, out var known)) return known;
-        SKImage? image = null;
-        try
-        {
-            using var stream = FileSystem.OpenAppPackageFileAsync($"ui/design/{name}.png").GetAwaiter().GetResult();
-            using var bitmap = SKBitmap.Decode(stream);
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or Java.IO.IOException) { }
-        return TabImages[name] = image;
-    }
+    private static SKImage? TabImage(string name) => PackageAssetCache.Image($"ui/design/{name}.png");
 }

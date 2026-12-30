@@ -180,9 +180,9 @@ public sealed partial class PokeparkPage
         }
 
         /// <summary>The device as the park's page shows it, twice its size, with the LCD of the widget's own preview.</summary>
-        public static SKImage? Portrait(SKImage? widget)
+        public static async Task<SKImage?> PortraitAsync(SKImage? widget)
         {
-            if (LoadDevice() is not { } art) return null;
+            if (await LoadDeviceAsync().ConfigureAwait(false) is not { } art) return null;
             const int k = 2;
             using var surface = SKSurface.Create(new SKImageInfo(WalkerDevice.Width * k, WalkerDevice.Height * k));
             var canvas = surface.Canvas;

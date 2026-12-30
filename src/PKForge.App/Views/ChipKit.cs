@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using PKForge.App.Services;
 using PKForge.Chrome;
 using SkiaSharp;
 using SkiaSharp.Views.Maui;
@@ -256,8 +257,6 @@ internal sealed class ChipArt(SKCanvas canvas, ChipPage page)
 
     // ── Pictures ──
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SKImage?> Icons = new(StringComparer.Ordinal);
-
     /// <summary>One of the artist's icons at whole art pixels, in one colour, its top left at (x, y).</summary>
     public void Icon(string name, float x, float y, SKColor color, float side = 16)
     {
@@ -266,18 +265,8 @@ internal sealed class ChipArt(SKCanvas canvas, ChipPage page)
         Canvas.DrawImage(image, SKRect.Create(Round(x), Round(y), side, side * image.Height / image.Width), Nearest, tint);
     }
 
-    internal static SKImage? IconImage(string name)
-    {
-        if (Icons.TryGetValue(name, out var known)) return known;
-        SKImage? image = null;
-        try
-        {
-            using var bitmap = SKBitmap.Decode(PksmIcons.GetPng(name, PksmIcons.White));
-            image = bitmap is null ? null : SKImage.FromBitmap(bitmap);
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException or ArgumentException) { }
-        return Icons.GetOrAdd(name, image);
-    }
+    internal static SKImage? IconImage(string name) =>
+        PksmIcons.Bitmap(name, PksmIcons.White) is { } bitmap ? SpriteImages.Of(bitmap) : null;
 
     internal static readonly SKSamplingOptions Nearest = new(SKFilterMode.Nearest, SKMipmapMode.None);
     internal static readonly SKSamplingOptions Soft = new(SKFilterMode.Linear, SKMipmapMode.Linear);

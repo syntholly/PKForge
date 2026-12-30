@@ -58,6 +58,7 @@ public sealed class FramePacer(FrameInvalidator frame)
     private readonly Stopwatch _watch = Stopwatch.StartNew();
     private long _last;
     private bool _running;
+    private bool _paused;
 
     /// <summary>Seconds since the pacer was created; for looping effects like a bob.</summary>
     public float Now => (float)_watch.Elapsed.TotalSeconds;
@@ -65,6 +66,7 @@ public sealed class FramePacer(FrameInvalidator frame)
     /// <summary>Starts (or keeps) the frame loop going.</summary>
     public void Kick()
     {
+        if (_paused) return;
         if (!_running)
         {
             _running = true;
@@ -86,7 +88,17 @@ public sealed class FramePacer(FrameInvalidator frame)
     /// <summary>Call last in a paint: queues the next frame while <paramref name="animating"/>.</summary>
     public void Continue(bool animating)
     {
-        _running = animating;
-        if (animating) frame.Request();
+        _running = !_paused && animating && frame.IsEffectivelyVisible();
+        if (_running) frame.Request();
     }
+
+    /// <summary>Stops animation while its owner is hidden or being removed.</summary>
+    public void Pause()
+    {
+        _paused = true;
+        _running = false;
+    }
+
+    /// <summary>Allows animation again after the owner is shown.</summary>
+    public void Resume() => _paused = false;
 }
